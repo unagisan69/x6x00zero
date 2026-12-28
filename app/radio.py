@@ -18,8 +18,8 @@ from models import PROFILES, MIN_HZ, MAX_HZ
 RATE = 48000
 FT8_RATE = RATE
 START = (
-    "audio_samplerate:48000;audio_stream_sample_type:int16;"
-    "audio_stream_channels:1;audio_stream_samples:1024;audio_start:0;"
+    "audio_samplerate:24000;audio_stream_sample_type:int16;"
+    "audio_stream_channels:1;audio_stream_samples:512;audio_start:0;"
 )
 MODES = {
     "lsb": 0,
@@ -73,14 +73,14 @@ def connection_diagnostic(reason, phase):
         pass
 
 
-def pcm(frame):
+def pcm(frame, previous=None):
     if len(frame) < 64:
         return
     rx, rate, fmt, _, _, count, kind, channels = struct.unpack_from("<8I", frame)
     if rx or kind != 1:
         return
     if (
-        rate != RATE
+        rate not in (24000, RATE)
         or fmt not in (0, 3)
         or channels not in (1, 2)
         or not 0 < count <= 16384
@@ -93,6 +93,16 @@ def pcm(frame):
     ]
     if fmt == 3:
         samples = (np.clip(samples, -1, 1) * 32767).astype("<i2")
+    if rate == 24000:
+        # Keep the radio's native 24 kHz on the wire. Interpolate across
+        # packet boundaries for the existing 48 kHz playback and DSP paths.
+        out = np.empty(len(samples) * 2, dtype="<i2")
+        out[1::2] = samples
+        out[0] = (
+            (int(samples[0]) if previous is None else previous) + int(samples[0])
+        ) // 2
+        out[2::2] = (samples[:-1].astype(np.int32) + samples[1:]) // 2
+        return out.tobytes()
     return samples.tobytes()
 
 
@@ -232,6 +242,7 @@ def listen(
         status("Connecting to TCI")
         with contextlib.closing(connect(host, port)) as ws:
             streaming = False
+            previous = None
             last = time.monotonic()
             while not stop.is_set():
                 if (
@@ -264,9 +275,10 @@ def listen(
                         )
                         worker.start()
                 elif streaming:
-                    audio = pcm(msg)
+                    audio = pcm(msg, previous)
                     if audio:
                         last = time.monotonic()
+                        previous = struct.unpack_from("<h", audio, len(audio) - 2)[0]
                         play(audio)
     except LINK_ERRORS as exc:
         raise ConnectionLost("Check TCI host and port") from exc

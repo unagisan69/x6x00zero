@@ -36,9 +36,9 @@ on Linux or ~/Library/Application Support/x6x00zero on macOS. Keep these private
 Use the [release downloads](https://github.com/unagisan69/x6x00zero/releases).
 Verify with SHA256SUMS. Cardputer Zero takes x6x00zero_*_arm64.deb (store code
 X6ZR). For Debian desktops install x6x00zero-desktop for amd64 or arm64
-(uConsole) with sudo apt install ./filename.deb. Linux startup disables
+(uConsole) with sudo apt install ./filename.deb. With optional administrator setup, Linux startup disables
 Wi-Fi power saving when supported and saves that preference for active
-NetworkManager connections. The narrow sudo helper is installed with the app.
+NetworkManager connections. The package installs no sudo policy. An administrator may review and validate /usr/share/doc/x6x00zero/x6x00zero-wifi-power.sudoers with visudo -cf before installing it as /etc/sudoers.d/x6x00zero-wifi-power owned by root with mode 0440.
 On Apple Silicon macOS 26+ open the DMG and drag x6x00zero into Applications.
 This local build is ad-hoc signed and unnotarized. Gatekeeper may prompt.
 

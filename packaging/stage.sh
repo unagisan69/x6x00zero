@@ -23,6 +23,6 @@ if [ "$INSTALL_PREFIX" != /usr ]; then
     ln -s "$APP_INSTALL_DIR/x6x00zero" "$STAGE/usr/bin/x6x00zero"
 fi
 
-# Narrow headless-safe privilege for live Wi-Fi power-save control at startup.
-install -D -m 755 app/wifi_power.py "$STAGE/usr/libexec/x6x00zero-wifi-power"
-install -D -m 440 packaging/linux/x6x00zero-wifi-power.sudoers "$STAGE/etc/sudoers.d/x6x00zero-wifi-power"
+# Optional administrator-approved Wi-Fi helper. No privilege rule is installed.
+install -D -m 755 app/wifi_power.py "$STAGE/usr/lib/x6x00zero/wifi-power"
+install -D -m 644 packaging/linux/x6x00zero-wifi-power.sudoers "$STAGE/usr/share/doc/x6x00zero/x6x00zero-wifi-power.sudoers"

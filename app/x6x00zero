@@ -164,7 +164,16 @@ class Receiver:
         setup_deadline = time.monotonic() + SETUP_RECOVERY_SECONDS
         last_setup_error = None
 
+        def prepare_playback():
+            nonlocal mac_player
+            if self.play_audio and is_macos() and mac_player is None:
+                from macos_audio import Playback
+                mac_player = Playback(RATE, os.environ.get("X6X00ZERO_AUDIO_DEVICE"), buffer_ms=600)
+
         def connection_status(status):
+            if status == "Opening RX stream":
+                # Opening Core Audio can take longer than the entire output queue.
+                prepare_playback()
             if failures and status in ("Finding radio", "Signing in", "Opening RX stream"):
                 status += f" · retry {failures}"
             self.update(status)
@@ -210,9 +219,7 @@ class Receiver:
                     self.update("Receiving audio")
                     return
                 if is_macos():
-                    from macos_audio import Playback
-                    if mac_player is None:
-                        mac_player = Playback(RATE, os.environ.get("X6X00ZERO_AUDIO_DEVICE"))
+                    prepare_playback()
                     volume = 0 if self.muted else self.volume
                     if volume != 100:
                         samples = np.frombuffer(pcm, dtype="<i2").astype(np.int32)

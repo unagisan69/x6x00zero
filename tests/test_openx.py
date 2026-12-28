@@ -66,6 +66,12 @@ class OpenX(unittest.TestCase):
             b"\xff\x7f",
         )
 
+    def test_native_rate_interpolation_does_not_wrap(self):
+        frame = struct.pack("<8I32x2h", 0, 24000, 0, 0, 0, 2, 1, 1, 32000, 30000)
+        self.assertEqual(
+            struct.unpack("<4h", pcm(frame, 28000)), (30000, 32000, 31000, 30000)
+        )
+
     def test_scope(self):
         frame = struct.pack("<HHIII3b", 65535, 3, 7074000, 100000, 3, -120, -60, -110)
         lo, hi, bins = spectrum(frame)

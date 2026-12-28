@@ -69,13 +69,13 @@ def device_index(selected, input=True):
 class Playback:
     """A bounded mono S16 receive queue; callbacks never wait for network data."""
 
-    def __init__(self, rate=48000, device=None):
+    def __init__(self, rate=48000, device=None, *, buffer_ms=300):
         self.rate = rate
         self.pending = bytearray()
         self.lock = threading.Lock()
         self.closed = False
         self.dropped = 0
-        self.limit = rate * 2 * 3 // 10
+        self.limit = rate * 2 * buffer_ms // 1000
         self.stream = _audio().RawOutputStream(
             samplerate=rate,
             channels=1,

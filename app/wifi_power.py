@@ -9,7 +9,7 @@ import subprocess
 import sys
 import uuid
 
-HELPER = Path("/usr/libexec/x6x00zero-wifi-power")
+HELPER = Path("/usr/lib/x6x00zero/wifi-power")
 NET = Path("/sys/class/net")
 WARNING = "Wi-Fi power saving could not be disabled. Check system permissions and Wi-Fi driver support."
 
