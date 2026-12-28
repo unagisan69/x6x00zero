@@ -280,6 +280,7 @@ class Receiver:
                            self.frequency_changed, self.scope_changed, self.take_tune,
                            self.take_commands, self.radio_state_changed,
                            on_audio_gap=self.audio_gap,
+                           take_tx=self.take_tx if self.tx_enabled else None,
                            connect_deadline=None if ever_ready else setup_deadline)
                     break
                 except (ConnectionLost, OSError) as error:
@@ -365,12 +366,17 @@ class Receiver:
         self.voice.cancel()
         with self.tune_lock:
             self.commands = [(a, v) for a, v in self.commands if a != "cw_send"]
+            if self.tx_enabled:
+                self.commands.append(("disarm", None))
             if not any(a == "cw_stop" for a, _ in self.commands):
                 self.commands.append(("cw_stop", None))
             if self.tx_current is not None:
                 self.tx_current.cancel.set()
             if self.tx_job is not None:
                 self.tx_job.cancel.set()
+                self.tx_job.error = "Cancelled"
+                self.tx_job.done.set()
+                self.tx_job = None
 
     def press_voice(self):
         if not self.voice_enabled or not self.busy():
@@ -1386,7 +1392,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
     map_rows = []
     held = None
     next_repeat = 0
-    menu_items = ["Bands", "Settings", "Logging", "Record QSO", "Map", "Help", "Back"]
+    menu_items = ["Bands", "Settings", "Logging", "Record QSO", "Map", "Help", "Call CQ", "Call selected", "Stop TX", "Back"]
     log_items = [
         "Wavelog",
         "QRZ",
@@ -1404,6 +1410,10 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
             ("Hide worked band/mode", "hide_worked"),
             ("Sync Log", "sync_log"),
             ("Show all decodes", "show_all_decodes"),
+            ("Power W (1-10)", "tx_power_w"),
+            ("TX level %", "tx_level"),
+            ("TX Hz / Auto", "tx_hz"),
+            ("CQ period", "cq_period"),
         ],
         "wavelog": [
             ("API URL", "wavelog_url"),
@@ -1635,7 +1645,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                             "↑: previous decode" if runtime_target()=="desktop" else "F / Fn+F: previous decode",
                             "↓: next decode" if runtime_target()=="desktop" else "X / Fn+X: next decode",
                             "Gold rows: your callsign",
-                            "Receive only · use Log for QSOs",
+                            "Tab for CQ/reply · Space stops TX",
                         ]
                     elif panel == "local":
                         items = [
@@ -1751,6 +1761,10 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     if key in (33, 45, 103, 108, 482):
                         held = None
                     continue
+                if pressed == 1 and key == 57 and not editing:
+                    stop_tx()
+                    notify("Transmit stopped")
+                    continue
                 if key == 28 and pressed == 1 and rx.radio_state.get("tx_fault"):
                     station.action("clear_fault")
                     notify("Checking radio RX to clear warning")
@@ -1804,7 +1818,6 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                     raise ValueError(f"Radio minimum is {minimum} W")
                                 if int(editing_values[field]) > maximum:
                                     raise ValueError(f"Radio maximum is {maximum} W")
-                                rx.command("ft8_power", int(editing_values[field]))
                             if panel != "manual":
                                 if str(settings["tx_hz"]).strip().lower() == "auto":
                                     settings["tx_hz"] = "Auto"
@@ -1882,7 +1895,19 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     elif key == 28 and pressed == 1:
                         if panel == "menu":
                             action = menu_items[choice]
-                            if action == "Map":
+                            if action == "Stop TX":
+                                stop_tx()
+                                panel = None
+                            elif action in ("Call CQ", "Call selected"):
+                                selected = history.current() if action == "Call selected" else None
+                                if not ready or not dial:
+                                    notify("Connect and choose a band first")
+                                elif action == "Call selected" and selected is None:
+                                    notify("Highlight a decode first")
+                                else:
+                                    station.action("cq" if selected is None else "call_selected", selected, dial)
+                                    panel = None
+                            elif action == "Map":
                                 show_map()
                             elif action == "Bands":
                                 stop_tx()
@@ -1999,7 +2024,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                 elif key == 1 and pressed == 1:
                     return
                 elif key == 28 and pressed == 1:
-                    notify("Receive only · Tab for Record QSO")
+                    notify("Tab for CQ, reply or log")
                 # B is retained as a convenience, with all band changes cancelling TX.
                 elif key == 48 and pressed == 1 and bands:
                     stop_tx()

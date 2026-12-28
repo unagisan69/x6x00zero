@@ -1,3 +1,10 @@
+# x6x00zero 0.2.0
+
+Adds experimental FT8 and FT4 contacts on Cardputer, Linux and macOS.
+Includes explicit CQ and reply controls, station power and level settings,
+TCI audio pacing, Remote meter checks and stop controls. Voice and CW
+remain receive only. Check existing station power before transmitting.
+
 # x6x00zero 0.1.0
 
 First receive-only release for OpenX6X00. Adds TCI audio and tuning, a separate

@@ -1,4 +1,4 @@
-"""Receive capabilities shared by both OpenX6X00 models."""
+"""Capabilities shared by both OpenX6X00 models."""
 
 import json
 from pathlib import Path
@@ -8,7 +8,9 @@ PROFILES = {
     model: dict(
         model=model,
         bands=CATALOG["bands"],
-        transmit=False,
+        transmit=False,  # Voice and CW keying
+        digital_tx=True,
+        rated_power_w=10,
         nr=False,
         tuner=False,
         ft8_data_mode=1,

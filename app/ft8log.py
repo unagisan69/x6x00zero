@@ -28,7 +28,7 @@ DEFAULTS = {
     "grid": "",
     "tx_hz": "Auto",
     "tx_level": "50",
-    "tx_power_w": "10",
+    "tx_power_w": "1",
     "cq_period": "Even",
     "qso_beep": True,
     "hide_worked": False,
@@ -128,7 +128,7 @@ def request(url, data, form=False):
                 "application/x-www-form-urlencoded" if form else "application/json"
             ),
             "Accept": "application/json",
-            "User-Agent": "x6x00zero/0.1.0",
+            "User-Agent": "x6x00zero/0.2.0",
         },
     )
     with urllib.request.urlopen(req, timeout=10) as response:

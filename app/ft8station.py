@@ -523,7 +523,7 @@ class Station:
                     if not self.clock_ok:
                         raise ValueError(self.clock_status)
                     profile = self.receiver.radio_state.get("profile", {})
-                    if not profile.get("transmit"):
+                    if not (profile.get("digital_tx") or profile.get("transmit")):
                         raise ValueError("This radio cannot transmit")
                     if not self.receiver.busy() or self.receiver.frequency != dial:
                         raise ValueError("Wait for the radio connection")
@@ -581,6 +581,10 @@ class Station:
                     )
                 )
             )
+            if link_gap and getattr(self.receiver, "tx_enabled", False) is True:
+                self.receiver.stop_tx()
+                self.sequence.stop("Radio disconnected. Start again")
+                link_gap = False
             if (
                 not self.recovering
                 and not self.recovery.blocked
@@ -843,6 +847,8 @@ class Station:
                     self.receiver.stop_tx()
                     self.sequence.stop("Auto CQ diagnostics failed; TX stopped")
             self.settle_auto()
+            if self.active and not self.sequence.enabled and self.receiver.radio_state.get("profile", {}).get("digital_tx"):
+                self.receiver.stop_tx()
             self.active = self.sequence.enabled
             self.status = self.sequence.status
         self.receiver.stop_tx()

@@ -1,6 +1,6 @@
 # x6x00zero
 
-Receive-only companion for Xiegu X6100 and X6200 radios running
+Radio companion for Xiegu X6100 and X6200 radios running
 [OpenX6X00](https://github.com/Guru-RF/OpenX6X00). Derived from
 [ICOMzero](https://github.com/unagisan69/ICOMzero/tree/c13e26ee853bbbcf9830f9cc8b9daa05fdfe6b98)
 under GPL-3.0-only. Separate app, profiles, update channel and logbook.
@@ -23,8 +23,31 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
 4. CW can change the radio mode and frequency. FT8 and FT4 use DIGU and
    designated band frequencies. Choose the band when prompted. Keep the
    device clock synchronized. Digital reception is silent. Tab opens the
-   menu for maps, display settings and manual contacts. No transmit, tuner
-   or keyer commands are implemented in this transport.
+   menu for maps, display settings and manual contacts.
+
+## FT8 and FT4 contacts (experimental)
+
+- Use only frequencies, power and modes authorized for your station. Verify
+  the antenna or load, matching, power supply and duty cycle. Disable split,
+  RIT and other transmitters. Close the radio's digital apps and unlock the dial.
+  Enable TCI and Remote panel access. Keep the radio within reach.
+- Enter your callsign, grid, TX level and power in Settings → Station
+  (Cardputer digital menu → Settings). Check saved power before each session,
+  including upgrades. New profiles start at 1 W. The maximum is the lower
+  of 10 W and the radio's limit. Starting a call can change the radio's
+  power setting, which persists. The measured output can overshoot before
+  software can react. Choose a clear audio offset. Auto uses 1500 Hz for
+  CQ and follows a selected signal for replies.
+- Choose the band, then **Call CQ** or highlight a decode and choose
+  **Call selected**. On Cardputer press Tab to see these commands.
+  These actions can transmit repeatedly and sequence a contact. Monitor
+  the exchange. Use **Stop TX** or Cardputer **Space** to cancel.
+  If the radio asks for permission, approve on its display, wait for RX,
+  clear the warning and start again. No voice PTT, CW keying or tuner control.
+- TX requires a verified clock, DIGU, power readback, live Remote meters
+  and TCI audio pacing. Lost telemetry, excess power or SWR above 2 stops
+  the exchange. Check the radio after any interruption. X6200 hardware
+  remains unverified. Both modes have simulated audio round-trip tests.
 
 Map uses PSK Reporter and local decodes. Online reports, updates and optional
 QRZ/Wavelog sync need internet access. Log supports manual entry, ADIF import

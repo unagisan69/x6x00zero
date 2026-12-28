@@ -386,6 +386,7 @@ class DesktopApp(DesktopLog):
             style="Danger.TButton",
             command=lambda: self.safe(self.sessions.stop_tx),
         )
+        self.global_stop.pack(side='right', padx=6)
         self.session_label = ttk.Label(
             self.header, text="No radio session", style="Muted.TLabel"
         )
@@ -1143,6 +1144,8 @@ class DesktopApp(DesktopLog):
             "<<ComboboxSelected>>", lambda _: self.safe(self.change_ft8_band)
         )
         self.automation_buttons = {}
+        for label, action in (("Call CQ", "cq"), ("Call selected", "call_selected"), ("Clear TX warning", "clear_fault")):
+            self.button(bar, label, lambda a=action: self.ft8_action(a)).pack(side="left", padx=3)
         self.style.configure(
             "ActiveMode.TButton", background="#285c43", foreground="#e0ffe9"
         )
@@ -1405,6 +1408,10 @@ class DesktopApp(DesktopLog):
         fields = (
             ("Call sign", "callsign"),
             ("Maidenhead grid", "grid"),
+            ("Power limit (1–10 W)", "tx_power_w"),
+            ("TX level (10–80%)", "tx_level"),
+            ("TX frequency (Hz or Auto)", "tx_hz"),
+            ("CQ period", "cq_period"),
         )
         for row, (label, key) in enumerate(fields):
             self.label(station, label, style="Muted.TLabel").grid(
@@ -1685,6 +1692,8 @@ class DesktopApp(DesktopLog):
         settings["callsign"] = settings["callsign"].strip().upper()
         settings["grid"] = settings["grid"].strip().upper()
         validate_station(settings)
+        if int(settings["tx_power_w"]) > 10:
+            raise ValueError("Maximum power is 10 W")
         save_settings(settings)
         self.notify("Station settings saved")
 

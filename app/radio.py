@@ -1,4 +1,4 @@
-"""OpenX6X00 LAN receive transport. TCI and Remote use independent WebSockets."""
+"""OpenX6X00 LAN transport. TCI and Remote use independent WebSockets."""
 
 import contextlib
 import select
@@ -13,6 +13,7 @@ import time
 import numpy as np
 import websocket
 
+from tci_tx import DigitalTX
 from models import PROFILES, MIN_HZ, MAX_HZ
 
 RATE = 48000
@@ -139,7 +140,7 @@ def connect(host, port):
         raise
 
 
-def panel(host, port, done, scope):
+def panel(host, port, done, scope, events=None):
     while not done.is_set():
         try:
             with contextlib.closing(connect(host, port)) as ws:
@@ -152,6 +153,14 @@ def panel(host, port, done, scope):
                     frame = ws.recv()
                     if not frame:
                         break
+                    if (
+                        isinstance(frame, str)
+                        and events is not None
+                        and frame.startswith(("state ", "pwrmax ", "t ", "m "))
+                    ):
+                        events.put((frame, time.monotonic()))
+                        if frame.startswith("t "):
+                            last = time.monotonic()
                     if isinstance(frame, bytes):
                         data = spectrum(frame)
                         if data and not done.is_set():
@@ -159,6 +168,9 @@ def panel(host, port, done, scope):
                             last = time.monotonic()
         except LINK_ERRORS:
             pass
+        finally:
+            if events is not None:
+                events.put(("offline", time.monotonic()))
         done.wait(4)
 
 
@@ -234,13 +246,18 @@ def listen(
     state,
     on_audio_gap=None,
     connect_deadline=None,
+    take_tx=None,
 ):
     session = Session(frequency, state)
     done = threading.Event()
     worker = None
     try:
         status("Connecting to TCI")
-        with contextlib.closing(connect(host, port)) as ws:
+        with contextlib.ExitStack() as stack:
+            ws = stack.enter_context(contextlib.closing(connect(host, port)))
+            tx = DigitalTX(ws, session, take_tx, model) if take_tx else None
+            if tx:
+                stack.callback(tx.cancel, "Disconnected")
             streaming = False
             previous = None
             last = time.monotonic()
@@ -252,8 +269,16 @@ def listen(
                 ) or time.monotonic() - last > 5:
                     raise ConnectionLost("TCI audio timed out")
                 if streaming:
-                    for command in session.controls(take_tune(), take_commands()):
-                        ws.send(command)
+                    target, actions = take_tune(), take_commands()
+                    if tx:
+                        for name, value in actions:
+                            tx.command(name, value)
+                        tx.tick()
+                        if tx.key is not None:
+                            last = time.monotonic()
+                    if not tx or tx.key is None:
+                        for command in session.controls(target, actions):
+                            ws.send(command)
                 if not select.select([ws.sock], [], [], 0.05)[0]:
                     continue
                 msg = ws.recv()
@@ -261,6 +286,8 @@ def listen(
                     raise ConnectionLost("TCI disconnected")
                 if isinstance(msg, str):
                     session.receive(msg)
+                    if tx:
+                        tx.text(msg)
                     if session.ready and not streaming:
                         state("model", model)
                         state("profile", PROFILES[model])
@@ -270,11 +297,20 @@ def listen(
                         streaming = True
                         worker = threading.Thread(
                             target=panel,
-                            args=(ws.sock.getpeername()[0], remote, done, scope),
+                            args=(
+                                ws.sock.getpeername()[0],
+                                remote,
+                                done,
+                                scope,
+                                tx.events if tx else None,
+                            ),
                             daemon=True,
                         )
                         worker.start()
                 elif streaming:
+                    if tx and len(msg) == 64:
+                        tx.chrono(msg)
+                        continue
                     audio = pcm(msg, previous)
                     if audio:
                         last = time.monotonic()
