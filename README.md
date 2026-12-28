@@ -42,8 +42,11 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   **Call selected**. On Cardputer press Tab to see these commands.
   These actions can transmit repeatedly and sequence a contact. Monitor
   the exchange. Use **Stop TX** or Cardputer **Space** to cancel.
-  If the radio asks for permission, approve on its display, wait for RX,
-  clear the warning and start again. No voice PTT, CW keying or tuner control.
+  With **Ask before TX** enabled, the radio may refuse the first request
+  and display a prompt for 20 seconds. Verify the client name and IP,
+  then select **Allow once** for this connection. Stay connected, wait
+  for RX, clear the warning and start the call again. A timeout means
+  the connection was denied. Reconnect before requesting permission again. No voice PTT, CW keying or tuner control.
 - TX requires a verified clock, DIGU, power readback, live Remote meters
   and TCI audio pacing. Lost telemetry, excess power or SWR above 2 stops
   the exchange. Check the radio after any interruption. X6200 hardware

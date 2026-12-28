@@ -104,6 +104,30 @@ class DigitalTests(unittest.TestCase):
         self.tx.tick(0.1, 0.1)
         self.assertTrue(self.tx.ready)
 
+    def test_denied_does_not_retry_or_require_reconnect(self):
+        self.setup_radio()
+        self.pending.append(self.job)
+        self.tx.tick(0, 0)
+        self.receive("trx:0,false;")
+        self.assertIn("Allow once", self.tx.fault)
+        self.assertFalse(self.job.started.is_set())
+        self.tx.command("clear_fault", None)
+        self.tx.tick(0.1, 0.1)
+        self.assertIsNone(self.tx.fault)
+        self.assertFalse(self.tx.ready)
+        self.assertEqual(
+            [c.args[0] for c in self.ws.send.call_args_list],
+            ["trx:0,true,tci;", "trx:0,false;"],
+        )
+
+    def test_interrupted_audio_is_not_a_permission_request(self):
+        self.setup_radio()
+        self.begin()
+        self.tx.chrono(CHRONO, 0.2)
+        self.receive("trx:0,false;")
+        self.assertIn("PTT dropped", self.tx.fault)
+        self.assertFalse(self.job.success)
+
     def test_abort(self):
         for fault in (
             "t 4 2.5 0",

@@ -42,7 +42,11 @@ class DigitalTX:
                 self.flags[name] = value
             if name == "trx" and value == "0,false" and self.key is not None:
                 if self.release is None:
-                    self.fail("TX refused or stopped. Check radio permission")
+                    self.fail(
+                        "PTT dropped during audio. Check radio."
+                        if self.job.started.is_set()
+                        else "TX refused. If prompted on radio, choose Allow once within 20 s. Stay connected, clear warning and retry."
+                    )
                 else:
                     self.rx_confirmed = True
 

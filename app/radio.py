@@ -132,6 +132,7 @@ def connect(host, port):
             f"ws://{host}:{port}/",
             socket=sock,
             timeout=2,
+            header=["User-Agent: x6x00zero"],
             suppress_origin=True,
             redirect_limit=0,
         )

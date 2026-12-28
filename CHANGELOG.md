@@ -1,3 +1,9 @@
+# x6x00zero 0.2.1
+
+Identifies x6x00zero on the OpenX6X00 transmit prompt. Explains the
+20-second approval window and distinguishes refused starts from an
+interruption during audio. A refusal never schedules a retry.
+
 # x6x00zero 0.2.0
 
 Adds experimental FT8 and FT4 contacts on Cardputer, Linux and macOS.
