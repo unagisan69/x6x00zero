@@ -2,6 +2,7 @@ name: Regression tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -26,6 +27,7 @@ jobs:
           make check decoder
           PYTHONPATH=app python3 -m unittest discover -s tests -v
   macos:
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
