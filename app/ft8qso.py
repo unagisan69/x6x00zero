@@ -31,6 +31,8 @@ def waveform(message, hz, rate=48000, level=50, mode="FT8"):
 
 def call_fields(message):
     parts = message.text.replace("<", "").replace(">", "").split()
+    if len(parts) == 2 and getattr(message, "to_me", False) and "<" in message.text:
+        return parts[1], ""
     if parts and parts[0] == "CQ":
         # CQ DX / CQ region messages are displayed but only unambiguous standard calls answered.
         if len(parts) >= 3 and re.fullmatch("[A-R]{2}[0-9]{2}", parts[-1]):

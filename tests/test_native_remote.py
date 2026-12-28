@@ -95,6 +95,43 @@ class RemoteTests(unittest.TestCase):
         self.ws.send.assert_called_with("ft8 stop")
         self.assertIn("Short TX", self.rx.radio_state["tx_fault"])
 
+    def timed_slot(self, late, elapsed, watts, countdown=1500):
+        self.auto_start()
+        start = time.monotonic()
+        with patch("native_remote.time.monotonic", return_value=start):
+            self.update(**{"in": countdown})
+        begin = start + 2 + late
+        with patch("native_remote.time.monotonic", return_value=begin):
+            self.update(sending=1)
+        with patch("native_remote.time.monotonic", return_value=begin + elapsed - 0.2):
+            self.rx.receive(f"t {watts} 1.3 0")
+        with patch("native_remote.time.monotonic", return_value=begin + elapsed):
+            self.update(sending=0)
+            self.tick()
+
+    def test_trimmed_start_with_rf_through_slot_end(self):
+        self.timed_slot(1.6, 11.04, 4)
+        self.assertTrue(self.rx.auto_active)
+        self.assertEqual(self.rx.rounds.count, 1)
+        self.assertNotIn("tx_fault", self.rx.radio_state)
+
+    def test_early_end_stops_even_with_power(self):
+        self.timed_slot(0, 11.04, 4)
+        self.assertIn("11.0s", self.rx.radio_state["tx_fault"])
+        self.ws.send.assert_called_with("ft8 stop")
+
+    def test_trimmed_start_without_rf_stops(self):
+        self.timed_slot(1.6, 11.04, 0)
+        self.ws.send.assert_called_with("ft8 stop")
+
+    def test_short_without_countdown_stops(self):
+        self.timed_slot(1.6, 11.04, 4, countdown=0)
+        self.ws.send.assert_called_with("ft8 stop")
+
+    def test_excessive_trim_stops(self):
+        self.timed_slot(3, 9.64, 4)
+        self.ws.send.assert_called_with("ft8 stop")
+
     def test_reply_uses_live_row(self):
         self.row()
         self.row()
@@ -226,6 +263,84 @@ class RemoteTests(unittest.TestCase):
         self.tick()
         self.assertFalse(self.rx.auto_active)
         self.ws.send.assert_called_with("ft8 stop")
+
+    def test_auto_stop_identifies_interlock_and_records_only_status(self):
+        from native_remote import save_auto_stop
+        from pathlib import Path
+
+        self.auto_start()
+        self.rx.host = "test.local"
+        self.update(auto=0)
+        with patch("native_remote.threading.Thread") as worker:
+            self.tick()
+            reason = self.rx.radio_state["tx_fault"]
+            self.assertIn("Radio Auto is off", reason)
+            (diagnostic,) = worker.call_args.kwargs["args"]
+        self.tick()
+        self.ws.send.assert_called_with("ft8 stop")
+        with tempfile.TemporaryDirectory() as folder, patch(
+            "native_remote.config_directory", return_value=Path(folder)
+        ):
+            save_auto_stop(diagnostic)
+            file = Path(folder) / "last-auto-stop.json"
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("K1ABC", file.read_text())
+            self.assertEqual(
+                json.loads(file.read_text())["reason"], "Radio Auto is off"
+            )
+
+    def test_auto_distinguishes_control_dial_and_identity(self):
+        self.auto_start()
+        r = self.rx
+        a = r.rounds
+        self.assertIsNone(r.auto_stop_reason(a))
+        r.may_tx = False
+        self.assertIn("permission", r.auto_stop_reason(a))
+        r.may_tx = True
+        self.panel_update(freq=14074000)
+        self.assertIn("Dial", r.auto_stop_reason(a))
+        self.panel_update(freq=7074000, pwr=11)
+        self.assertIn("Power", r.auto_stop_reason(a))
+        self.panel_update(pwr=10)
+        with patch("radio_identity.station_for", return_value={}):
+            self.assertIn("identity", r.auto_stop_reason(a))
+
+    def test_auto_stale_armed_stops_at_two_seconds(self):
+        self.auto_start()
+        self.rx.meter -= 2.1
+        self.tick()
+        self.assertFalse(self.rx.auto_active)
+        self.assertIn("No meter", self.rx.radio_state["tx_fault"])
+        self.tick()
+        self.ws.send.assert_called_with("ft8 stop")
+
+    def test_auto_disarmed_meter_gap_waits_for_fresh_rx(self):
+        self.auto_start()
+        self.send_slot()
+        self.send_slot()
+        self.update(cq=0, tx=0, next="")
+        self.directed(2326, "<K1ABC> N1UL/2")
+        self.ws.reset_mock()
+        self.rx.meter -= 2.3
+        self.tick()
+        self.assertIn("waiting for meter", self.rx.status)
+        self.ws.send.assert_not_called()
+        self.rx.receive("m -80")
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 2326")
+
+    def test_auto_disarmed_stale_timeout_never_rearms(self):
+        self.auto_start()
+        self.send_slot()
+        self.send_slot()
+        self.update(cq=0, tx=0, next="")
+        self.ws.reset_mock()
+        self.rx.meter -= 5.1
+        self.tick()
+        self.rx.receive("m -80")
+        self.tick()
+        self.assertFalse(self.rx.auto_active)
+        self.ws.send.assert_not_called()
 
     def test_auto_aborts_on_control_loss(self):
         self.auto_start()
@@ -517,6 +632,61 @@ class RemoteTests(unittest.TestCase):
         self.auto_start()
         self.tick()
         self.ws.send.assert_called_once_with("ft8 cq")
+
+    def test_type4_portable_caller_while_disarmed(self):
+        self.auto_start()
+        self.send_slot()
+        self.send_slot()
+        self.update(cq=0, tx=0, next="")
+        self.update(next="N1UL/2 K1ABC -08", qso=1)
+        self.directed(2326, "<K1ABC> N1UL/2")
+        self.rx.rounds.resume = time.monotonic()
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 2326")
+        self.assertEqual(self.rx.rounds.partner, "N1UL/2")
+        self.assertTrue(self.rx.auto_active)
+        self.update(tx=1, next="N1UL/2 K1ABC -08")
+        self.send_slot()
+        self.assertEqual(self.rx.rounds.last_sent, "N1UL/2 K1ABC -08")
+
+    def test_portable_preempts_unanswered_target(self):
+        self.fallback()
+        self.directed(434, "<K1ABC> PA/W1AW")
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 434")
+        self.update(next="PA/W1AW K1ABC +02")
+        self.assertIsNone(self.rx.rounds.redirect)
+        self.assertEqual(self.rx.rounds.partner, "PA/W1AW")
+
+    def test_portable_manual_reply(self):
+        with patch("radio_identity.station_for", return_value={"callsign": "K1ABC"}):
+            msg = self.directed(44, "<K1ABC> N1UL/2")
+            self.assertIsNot(self.rx.action("reply", msg, 7074000), False)
+            self.tick()
+            self.ws.send.assert_called_once_with("ft8 reply 44")
+
+    def test_ambiguous_or_unrelated_queue_stays_disarmed(self):
+        self.auto_start()
+        self.send_slot()
+        self.send_slot()
+        self.update(cq=0, tx=0, next="N1UL/2 K1ABC -08")
+        for i, text in enumerate(
+            (
+                "<K1ABC> <...>",
+                "<K1ABC> BAD/2",
+                "<K2ABC> N1UL/2",
+                "K1ABC N1UL/2",
+                "<K1ABC> N1UL/2 73",
+                "K1ABC W1AW FN31",
+            ),
+            100,
+        ):
+            self.directed(i, text)
+        self.rx.rounds.resume = time.monotonic()
+        self.tick()
+        self.assertFalse(self.rx.auto_active)
+        self.assertIn("N1UL/2", self.rx.status)
+        self.ws.send.assert_called_with("ft8 stop")
 
     def test_cardputer_volume_key_events(self):
         import runpy

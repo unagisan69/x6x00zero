@@ -4,6 +4,7 @@ import contextlib
 import math
 import radio_identity
 from ft8qso import call_fields
+from native_auto import Rounds, directed_fields
 import json
 import os
 import re
@@ -19,6 +20,22 @@ from ft8 import Message
 from models import PROFILES
 from radio import connect
 from runtime import config_directory
+
+
+def save_auto_stop(data):
+    """Keep disk I/O off the Remote worker while it requests Stop."""
+    temp = None
+    try:
+        folder = config_directory()
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as out:
+            temp = out.name
+            json.dump(data, out, allow_nan=False)
+        os.replace(temp, folder / "last-auto-stop.json")
+    except (OSError, ValueError, TypeError):
+        if temp:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
 
 
 def token_path(host, port):
@@ -254,7 +271,7 @@ class RemoteDigital:
         self.band_pause = 0
         self.claimed = self.offset_sent = False
         self.changes = 0
-        self.tone_start = None
+        self.tone_start = self.slot_due = self.last_rf = None
         self.last_ping = 0
         self.ready_at = float("inf")
         self.target = None
@@ -439,6 +456,7 @@ class RemoteDigital:
             match[4].strip(),
             int(r["snr"]),
             r["t"] == 5,
+            to_me=r["t"] == 4,
         )
         if not any(i == r["id"] for _, i, _ in self.rows):
             self.rows.append((msg, r["id"], now))
@@ -471,6 +489,8 @@ class RemoteDigital:
         elif k == "ctl":
             self.control = value.startswith("browser ") and value.endswith(" 1")
             if self.owned and not self.control:
+                if self.rounds:
+                    return self.stop_auto("Control lost. Stop on radio", now)
                 self.fault("Control lost. Stop on radio")
         elif k == "state":
             p = json.loads(value)
@@ -496,6 +516,8 @@ class RemoteDigital:
                 raise ValueError("Invalid meter")
             self.meter = now
             if k == "t":
+                if self.owned and self.tone_start is not None and numbers[0] > 0:
+                    self.last_rf = now
                 for name, number in zip(("watts", "swr", "alc"), numbers):
                     self.radio_state[name] = number
                     self.radio_state[name + "_at"] = now
@@ -528,13 +550,45 @@ class RemoteDigital:
                         self.qso_revision += 1
                         self.worked.add(call)
             complete = False
+            # Remote's "in" is milliseconds to the upcoming slot. Zero can
+            # also mean the slot is already underway. Keep the last positive
+            # countdown for this exact message, never the host's wall clock.
+            if self.owned and not f["sending"] and self.tone_start is None:
+                if not f["tx"] or not f.get("next") or f["next"] != self.ft.get("next"):
+                    self.slot_due = None
+                remaining = f.get("in", -1)
+                if f["tx"] and f.get("next") and 0 < remaining <= 3000:
+                    self.slot_due = now + remaining / 1000
             if self.owned and f["sending"] and not self.ft.get("sending"):
                 self.tone_start = now
+                self.last_rf = None
+                if f.get("next") != self.ft.get("next"):
+                    self.slot_due = None
             if self.owned and not f["sending"] and self.tone_start is not None:
-                if now - self.tone_start < self.spec.duration - 1 and not self.stop_due:
-                    self.fault("Short TX. Check radio audio")
-                complete = now - self.tone_start >= self.spec.duration - 1
-                self.tone_start = None
+                elapsed = now - self.tone_start
+                complete = elapsed >= self.spec.duration - 1
+                # Native tx_worker can trim up to one fifth from the front
+                # of a late slot. Accept only with RF through the expected end.
+                if (
+                    not complete
+                    and self.slot_due is not None
+                    and self.last_rf is not None
+                ):
+                    start = self.slot_due + self.spec.tx_offset
+                    end = start + self.spec.duration
+                    complete = (
+                        self.spec.duration * 0.8 <= elapsed
+                        and start < self.tone_start <= start + self.spec.duration * 0.2
+                        and end - 0.5 <= self.last_rf <= now <= end + 1
+                        and now - self.last_rf <= 0.5
+                        and f["tx"]
+                        and self.control
+                        and self.may_tx
+                        and not self.radio_state.get("tx_fault")
+                    )
+                if not complete and not self.stop_due:
+                    self.fault(f"Short TX {elapsed:.1f}s · check radio")
+                self.tone_start = self.slot_due = self.last_rf = None
             if self.rounds and self.rounds.resume is not None:
                 self.rounds.observe(f)
             if self.rounds and self.owned and self.rounds.resume is None:
@@ -667,7 +721,7 @@ class RemoteDigital:
                     not own
                     or value is None
                     or value.local_tx
-                    or not value.text.startswith(own + " ")
+                    or not directed_fields(value, own)[0]
                     or value.text.endswith(" 73")
                     or not any(
                         m is value and age < 90
@@ -694,7 +748,6 @@ class RemoteDigital:
                 # Explicit operator takeover cancels further automatic rounds.
                 self.rounds = None
             if name == "auto_cq":
-                from native_auto import Rounds
                 from ft8log import load_settings
 
                 own = radio_identity.station_for(self.host).get("callsign")
@@ -819,7 +872,7 @@ class RemoteDigital:
                 a.after_id = self.latest_id
         self.limit = p["pwr"]
         self.owned = True
-        self.tone_start = None
+        self.tone_start = self.slot_due = self.last_rf = None
         self.started = None
         self.armed_at = now
         self.armed_dial = dial
@@ -835,6 +888,61 @@ class RemoteDigital:
             for m, i, when in reversed(self.rows)
             if self.latest_id - i < 48 and i > a.after_id
         ]
+
+    def auto_stop_reason(self, a):
+        p, f = self.panel, self.ft
+        if not self.control:
+            return "Remote control lost"
+        if not self.may_tx:
+            return "TX permission lost"
+        if self.target or self.frequency != a.dial:
+            return "Dial changed"
+        if not f.get("open") or p.get("app") != self.spec.name:
+            return f"{self.spec.name} closed or switched"
+        if f.get("proto") != self.proto or f.get("slot") != self.spec.period * 1000:
+            return "Protocol or slot changed"
+        if p.get("mode") != 3:
+            return "Radio left DIGU"
+        if not f.get("auto"):
+            return "Radio Auto is off"
+        if f.get("hound"):
+            return "Hound mode enabled"
+        if f.get("nocall"):
+            return "Radio callsign missing"
+        if not self.valid_power():
+            return f"Power invalid (max {self.max_power:g} W)"
+        if p.get("tune") != 0:
+            return "Check radio tuner"
+        own = radio_identity.station_for(self.host).get("callsign")
+        if not own:
+            return "Station identity unavailable"
+        if own != a.own:
+            return "Station callsign changed"
+        return None
+
+    def stop_auto(self, reason, now):
+        # Retain only the latest guard failure. No tokens, calls or messages.
+        diagnostic = {
+            "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "reason": reason,
+            "mode": self.spec.name,
+            "phase": self.rounds.phase,
+            "meter_age_s": (
+                round(now - self.meter, 2) if math.isfinite(self.meter) else None
+            ),
+            "control": self.control,
+            "may_tx": self.may_tx,
+            "dial": self.frequency,
+            "power_w": self.panel.get("pwr"),
+            "tx": self.panel.get("tx"),
+            "armed": self.ft.get("tx"),
+            "sending": self.ft.get("sending"),
+        }
+        self.fault("Auto CQ stopped · " + reason)
+        if self.host:
+            threading.Thread(
+                target=save_auto_stop, args=(diagnostic,), daemon=True
+            ).start()
 
     def tick(self, ws, now):
         p, f = self.panel, self.ft
@@ -880,19 +988,28 @@ class RemoteDigital:
                 ws.send(f"ft8 txfreq {self.offset}")
             self.offset = None
         a = self.rounds
-        if a and (
-            not self.control
-            or not self.may_tx
-            or not self.ready
-            or self.frequency != a.dial
-            or not f.get("auto")
-            or f.get("hound")
-            or f.get("nocall")
-            or not self.valid_power()
-            or p.get("tune")
-            or radio_identity.station_for(self.host).get("callsign") != a.own
-        ):
-            return self.fault("Auto CQ stopped · check radio")
+        if a:
+            reason = self.auto_stop_reason(a)
+            if reason:
+                return self.stop_auto(reason, now)
+            # Do not select a caller or start a new round until the meter
+            # is fresh enough for transmit(). Only wait in confirmed idle RX.
+            age = now - self.meter
+            if (
+                age > 1
+                and age < 5
+                and a.resume is not None
+                and self.stop_due is None
+                and not self.active
+                and not self.sending
+                and f.get("tx") == 0
+                and p.get("tx") == 0
+                and not self.stop.is_set()
+            ):
+                self.status = f"Auto CQ · waiting for meter ({age:.1f}s)"
+                return
+            if age >= 2:
+                return self.stop_auto(f"No meter for {age:.1f}s", now)
         if self.stop_due is not None:
             if a and a.resume and now >= a.resume:
                 return self.fault("Stop not confirmed · check radio")
@@ -906,7 +1023,9 @@ class RemoteDigital:
                 return self.fault("Unexpected TX during Auto CQ")
             # Process an incoming answer as soon as it decodes. Waiting for
             # the fallback deadline can miss the next eligible transmit slot.
-            msg = a.response(self.fresh_answers(a, now), self.spec.period)
+            msg = a.response(
+                self.fresh_answers(a, now), self.spec.period, f.get("next", "")
+            )
             if msg:
                 call = call_fields(msg)[0]
                 a.queue.pop(call, None)
@@ -915,7 +1034,7 @@ class RemoteDigital:
                 self.status = "Auto CQ · listening"
                 return
             elif f.get("next"):
-                return self.fault("Review queued answer on radio")
+                return self.fault("Check radio reply: " + f["next"][:32])
             else:
                 msg = a.choose(self.live_rows(now), self.worked)
             if msg is False:

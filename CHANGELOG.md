@@ -1,3 +1,19 @@
+# x6x00zero 0.4.6
+
+Show the specific Auto CQ interlock and keep the latest guard failure
+in last-auto-stop.json. In confirmed disarmed receive between rounds,
+wait briefly for a fresh meter before selecting another transmission.
+Armed sessions retain the two-second stale-meter cutoff.
+
+# x6x00zero 0.4.5 (local preview)
+
+Match resolved portable callers in native FT8 and FT4 messages, including
+two-call replies without a grid. During the listening window, match a
+pending radio reply to its recent decode before continuing. Show the
+pending text when the destination cannot be verified. Check late FT8
+starts against the radio countdown and RF meter. Report elapsed time
+when a short transmission stops repeats.
+
 # x6x00zero 0.4.4
 
 Run the internal ATU on FT8 and FT4 entry and confirmed digital band

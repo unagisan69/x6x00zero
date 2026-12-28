@@ -1,6 +1,6 @@
 {
   "package_name": "x6x00zero",
-  "version": "0.4.4",
+  "version": "0.4.6",
   "app_name": "x6x00zero",
   "bin_name": "x6x00zero",
   "description": "OpenX6X00 radio companion for Xiegu X6100 and X6200",

@@ -71,6 +71,7 @@ class Message:
     text: str
     snr: int
     local_tx: bool = False
+    to_me: bool = False  # OpenX6X00 CELL_RX_TO_ME
 
     @property
     def key(self):

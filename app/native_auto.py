@@ -6,6 +6,32 @@ from ft8qso import call_fields
 from ft8log import DEFAULTS, validate_digital
 
 
+def directed_fields(msg, own):
+    """Match decoded native replies, including resolved type 4 calls without grids."""
+    words = msg.text.split()
+    if msg.local_tx or len(words) not in (2, 3):
+        return "", ""
+    if words[0] not in (own, f"<{own}>"):
+        return "", ""
+    call, tail = call_fields(msg)
+    if not call or call == own or words[1] not in (call, f"<{call}>"):
+        return "", ""
+    if "<" in msg.text or not AutoCQ.automatic_call(call) or not tail:
+        if not getattr(msg, "to_me", False):
+            return "", ""
+        if "<" not in msg.text and (not tail or "/" not in call):
+            return "", ""
+        parts = call.split("/")
+        if (
+            len(call) > 11
+            or len(parts) > 2
+            or not all(re.fullmatch("[A-Z0-9]+", part) for part in parts)
+            or not any(AutoCQ.automatic_call(part) for part in parts)
+        ):
+            return "", ""
+    return call, tail
+
+
 class Rounds:
     def __init__(self, settings, own, dial, ft):
         validate_digital(settings)
@@ -24,13 +50,10 @@ class Rounds:
         self.logged_age = ft.get("logged_s", -1)
 
     def hear(self, msg):
-        call, tail = call_fields(msg)
+        call, tail = directed_fields(msg, self.own)
         if (
-            not msg.local_tx
-            and msg.text.startswith(self.own + " ")
+            call
             and tail not in ("73", "RR73", "RRR")
-            and "<" not in msg.text
-            and AutoCQ.automatic_call(call)
             and call not in self.completed
             and call not in (self.partner, self.own)
             and (call in self.queue or len(self.queue) < 16)
@@ -61,6 +84,10 @@ class Rounds:
             if call == self.partner:
                 self.phase = "logged"
         self.logged, self.logged_age = call, age
+        # While disarmed, a firmware suggestion is not a transmitted stage.
+        # Keep the caller queued until its decode has been matched.
+        if self.resume is not None:
+            return
         text = f.get("next", "")
         if not text or text == self.stage:
             return
@@ -74,20 +101,13 @@ class Rounds:
             self.partner = parts[0]
             self.queue.pop(self.partner, None)
 
-    def response(self, rows, period):
+    def response(self, rows, period, queued=""):
         """New directed traffic after the last TX, in firmware ID order."""
         for m, i, age in rows:
             if i <= self.after_id or age > 2 * period or m.local_tx:
                 continue
-            words = m.text.split()
-            if (
-                len(words) != 3
-                or words[0] != self.own
-                or not AutoCQ.automatic_call(words[1])
-            ):
-                continue
-            _, call, tail = words
-            if call == self.own:
+            call, tail = directed_fields(m, self.own)
+            if not call or (queued and not queued.startswith(f"{call} {self.own} ")):
                 continue
             if self.last_sent == f"{call} {self.own} RR73" and re.fullmatch(
                 r"R[+-]\d{2}", tail
@@ -99,7 +119,9 @@ class Rounds:
                 continue
             if call in self.completed or tail == "73":
                 continue
-            if re.fullmatch(r"(?:R?[+-]\d{2}|[A-R]{2}\d{2}|RRR|RR73)", tail):
+            if not tail or re.fullmatch(
+                r"(?:R?[+-]\d{2}|[A-R]{2}\d{2}|RRR|RR73)", tail
+            ):
                 return m
         return None
 

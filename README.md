@@ -59,6 +59,12 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   Click the waterfall on desktop or use Z/C with the waterfall visible on
   Cardputer to move the offset in RX. During TX the last waterfall stays
   visible and frequency changes are ignored.
+- Auto CQ recognizes resolved portable callers, including two-call replies
+  without a grid. If the radio has a reply queued, the app checks the
+  destination against a recent decode. When an Auto CQ safety check stops
+  a round, the app displays the reason and saves the most recent failure
+  in `last-auto-stop.json` in the local settings directory. The record
+  includes radio status and timing, without callsigns or message text.
 - **Auto CQ** requires Auto enabled on the radio and a readable identity.
   The defaults are two CQs, then up to five different stations in decreasing
   signal strength, two calls each. The app allows a receive period after
