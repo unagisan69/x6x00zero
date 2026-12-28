@@ -272,9 +272,9 @@ class SettingsScreens:
                 self.message("Check settings", str(error))
 
     def logging(self):
-        from ft8log import load_settings, save_settings
-        from contacts import callsign, grid
-
+        from ft8log import load_settings
+        import radio_identity
+        radio_identity.refresh(self.store.config()["Host"])
         choice = 0
         while True:
             settings = load_settings()
@@ -296,18 +296,7 @@ class SettingsScreens:
             if selected in (2, 3):
                 self.logging_provider(("wavelog", "qrz")[selected - 2])
                 continue
-            key = ("callsign", "grid")[selected]
-            value = self.input(
-                "Your callsign" if selected == 0 else "Maidenhead grid",
-                settings[key],
-                limit=24,
-            )
-            if value is not None:
-                try:
-                    settings[key] = callsign(value) if selected == 0 else grid(value)
-                    save_settings(settings)
-                except ValueError as error:
-                    self.message("Check station", str(error))
+            self.message("Radio identity", "Edit call and grid on OpenX6X00")
 
     def logging_provider(self, service):
         from ft8log import load_settings, save_settings, test_service

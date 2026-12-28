@@ -1,6 +1,9 @@
 """OpenX6X00 panel protocol. No host audio or PTT in digital mode."""
 
 import contextlib
+import math
+import radio_identity
+from ft8qso import call_fields
 import json
 import os
 import re
@@ -92,7 +95,7 @@ class RemoteDigital:
 
     native = True
     recovering = tuning = tx_enabled = False
-    automation_action = current_partner = saved_qso = scope = None
+    current_partner = saved_qso = scope = None
     qso_revision = session_revision = 0
     clock_status = "Radio clock"
     sequence = SimpleNamespace(enabled=False)
@@ -122,10 +125,72 @@ class RemoteDigital:
         self.ready_at = float("inf")
         self.target = None
         self.waiting = None
-        self.auto_active = False
+        self.rounds = None
+        self.host = None
+        self.max_power = 10
+        self.offset = None
+        self.latest_id = 0
+        self.last_log_event = None
+        self.worked = set()
+
+    @property
+    def auto_active(self):
+        return self.rounds is not None
+
+    @property
+    def automation_action(self):
+        return "auto_cq" if self.auto_active else None
+
+    @property
+    def sending(self):
+        return bool(
+            self.ft.get("sending")
+            or self.radio_state.get("ptt")
+            or self.panel.get("tx")
+            or self.panel.get("tune")
+        )
+
+    def valid_power(self):
+        power = self.panel.get("pwr")
+        return (
+            type(power) in (float, int)
+            and math.isfinite(power)
+            and 0 < power <= self.max_power
+        )
+
+    def offset_ok(self):
+        return (
+            self.ready
+            and self.control
+            and self.may_tx
+            and not self.sending
+            and not self.pending
+            and not self.stop_due
+            and not self.target
+            and not self.radio_state.get("tx_fault")
+            and self.waterfall
+            and time.monotonic() - self.waterfall[-1][0] < 3
+        )
+
+    def set_offset(self, fraction=None, step=0):
+        with self.lock:
+            if not self.offset_ok():
+                return False
+            _, lo, hi, _ = self.waterfall[-1]
+            hz = (
+                round(lo + fraction * (hi - lo))
+                if fraction is not None
+                else self.ft["txf"] + step
+            )
+            if max(200, lo) <= hz <= min(2800, hi):
+                self.offset = hz
+                return True
+            return False
 
     def start(self, settings):
         host, _, port, model = settings
+        self.host = host
+        radio_identity.refresh(host)
         self.radio_state["profile"] = PROFILES[model]
         self.thread = threading.Thread(target=self.run, args=(host, port), daemon=True)
         self.thread.start()
@@ -141,7 +206,7 @@ class RemoteDigital:
         return bool(
             self.pending
             or self.owned
-            or self.ft.get("tx")
+            or (self.ft.get("tx") and self.ft.get("next"))
             or self.ft.get("sending")
             or self.ft.get("cq")
         )
@@ -163,17 +228,28 @@ class RemoteDigital:
             with self.lock:
                 self.rows.clear()
                 self.waterfall.clear()
+                self.offset = None
+                self.latest_id = 0
+                self.worked.clear()
 
     def snapshot(self):
         with self.lock:
             rows = [m for m, _, _ in self.rows]
         return (
             rows,
-            self.spec.name + " · " + str(self.ft.get("txf", "—")) + " Hz",
+            self.spec.name
+            + " · "
+            + str(self.ft.get("txf", "—"))
+            + " Hz · Set "
+            + str(self.panel.get("pwr", "—"))
+            + " W · "
+            + radio_identity.station_for(self.host).get("callsign", "—"),
             (time.time() % self.spec.period / self.spec.period),
         )
 
     def row(self, r, now):
+        if isinstance(r.get("id"), int):
+            self.latest_id = max(self.latest_id, r["id"])
         if not self.ready or now < self.ready_at or r.get("t") not in (2, 3, 4, 5):
             return
         match = re.fullmatch(r"(\d\d):(\d\d):(\d\d)\s+(.+)", r["x"])
@@ -196,6 +272,10 @@ class RemoteDigital:
         if not any(i == r["id"] for _, i, _ in self.rows):
             self.rows.append((msg, r["id"], now))
             self.last_row = now
+            if r.get("w"):
+                self.worked.add(call_fields(msg)[0])
+            if self.rounds:
+                self.rounds.hear(msg)
 
     def receive(self, msg):
         import struct
@@ -212,6 +292,9 @@ class RemoteDigital:
             role, tx, *_ = value.split()
             self.authorized = role in ("operate", "admin")
             self.may_tx = self.authorized and tx == "1"
+        elif k == "pwrmax":
+            maximum = float(value) / 10
+            self.max_power = min(10, maximum) if math.isfinite(maximum) else 0
         elif k == "ctl":
             self.control = value.startswith("browser ") and value.endswith(" 1")
             if self.owned and not self.control:
@@ -227,13 +310,11 @@ class RemoteDigital:
                 mode=1 if p["mode"] == 3 else -1,
                 data_mode=int(p["mode"] == 3),
                 ptt=bool(p["tx"]),
-                power=p["pwr"],
+                power=p.get("pwr"),
             )
         elif k == "tx":
             self.radio_state["ptt"] = value == "1"
         elif k in ("m", "t"):
-            import math
-
             numbers = list(map(float, value.split()))
             if not all(map(math.isfinite, numbers)) or len(numbers) != (
                 3 if k == "t" else 1
@@ -251,20 +332,65 @@ class RemoteDigital:
             if (self.ft.get("open"), self.ft.get("proto")) != (f["open"], f["proto"]):
                 self.activate(clear=True)
                 self.session_revision += 1
+            # logged_s ticks on every panel update. Only signal new saves,
+            # never replay the most recent contact when attaching to a radio.
+            call, age = f.get("logged"), f.get("logged_s", -1)
+            if call and 0 <= age < 30:
+                last = self.last_log_event
+                if not last or last[0] != call or now - age > last[1] + 2:
+                    self.last_log_event = call, now - age
+                    if (
+                        self.ft.get("open")
+                        and f["open"]
+                        and self.ft.get("proto") == f["proto"]
+                        and age < 8
+                    ):
+                        band = next(
+                            (b for b, hz in self.spec.bands if hz == self.frequency), ""
+                        )
+                        self.saved_qso = dict(
+                            call=call, source="radio", mode=self.spec.name, band=band
+                        )
+                        self.qso_revision += 1
+                        self.worked.add(call)
+            complete = False
             if self.owned and f["sending"] and not self.ft.get("sending"):
                 self.tone_start = now
             if self.owned and not f["sending"] and self.tone_start is not None:
                 if now - self.tone_start < self.spec.duration - 1 and not self.stop_due:
                     self.fault("Short TX. Check radio audio")
+                complete = now - self.tone_start >= self.spec.duration - 1
                 self.tone_start = None
+            if self.rounds and self.rounds.resume is not None:
+                self.rounds.observe(f)
+            if self.rounds and self.owned and self.rounds.resume is None:
+                a = self.rounds
+                limit = complete and a.sent()
+                a.observe(f)
+                if self.started and not f["tx"] and not f["sending"]:
+                    self.rounds = None
+                elif not f["sending"] and (
+                    limit
+                    or (self.started and not f.get("next") and f["tx"] and not f["cq"])
+                ):
+                    # Cancel repeats before waiting for the final RX period.
+                    a.after_id = self.latest_id
+                    a.resume = now + 2 * self.spec.period - self.spec.duration + 3
+                    self.stop_due = now
             self.ft = f
-            if self.owned and (f["sending"] or f["cq"] or f["tx"]):
+            if self.owned and (f["sending"] or f["cq"] or (f["tx"] and f.get("next"))):
                 self.started = now
             if not (f["sending"] or f["tx"] or f["cq"]):
                 if self.started or self.stop_due:
                     self.owned = False
                     self.started = self.stop_due = None
-            self.auto_active = bool(f.get("auto") and f.get("tx"))
+            elif (
+                self.started
+                and not (f["sending"] or f["cq"] or f.get("next"))
+                and not self.stop_due
+            ):
+                self.owned = False
+                self.started = None
         elif k == "ft8r":
             self.row(json.loads(value), now)
         elif k == "err":
@@ -277,7 +403,7 @@ class RemoteDigital:
 
     def stop_tx(self):
         with self.lock:
-            self.pending = None
+            self.rounds = self.offset = self.pending = None
             if self.control and (self.owned or self.active):
                 self.stop_due = time.monotonic()
 
@@ -307,31 +433,76 @@ class RemoteDigital:
                 self.saved_qso = qso
                 self.qso_revision += 1
             return
-        if name not in ("cq", "reply", "call_selected"):
+        if name not in ("cq", "reply", "call_selected", "auto_cq"):
             return
-        from ft8log import load_settings
-
-        settings = load_settings()
-        hz = settings.get("tx_hz", "Auto")
         with self.lock:
             if self.stop.is_set() or self.radio_state.get("tx_fault"):
                 self.status = "Check radio before TX"
-                return
-            if self.active or self.stop_due:
-                self.status = "Stop active TX first"
-                return
-            self.offset_sent = False
-            self.pending = (
-                name,
-                value,
-                dial,
-                int(settings["tx_power_w"]),
-                None if str(hz).lower() == "auto" else int(hz),
-                time.monotonic() + 3,
+                return False
+            manual = name == "reply"
+            if manual:
+                own = radio_identity.station_for(self.host).get("callsign")
+                if (
+                    not own
+                    or value is None
+                    or value.local_tx
+                    or not value.text.startswith(own + " ")
+                    or value.text.endswith(" 73")
+                    or not any(
+                        m is value and age < 90
+                        for m, age in self.live_rows(time.monotonic())
+                    )
+                ):
+                    self.status = "Select a recent message addressed to you"
+                    return False
+            replace_cq = (
+                name in ("reply", "call_selected")
+                and (self.ft.get("cq") or manual)
+                and self.owned
+                and not self.pending
             )
+            if (
+                (self.active and not replace_cq)
+                or self.stop_due
+                or self.sending
+                or (self.rounds and not manual)
+            ):
+                self.status = "Stop active TX first"
+                return False
+            if manual:
+                # Explicit operator takeover cancels further automatic rounds.
+                self.rounds = None
+            if name == "auto_cq":
+                from native_auto import Rounds
+                from ft8log import load_settings
+
+                own = radio_identity.station_for(self.host).get("callsign")
+                if not own or not self.ft.get("auto"):
+                    self.fault("Check radio identity and enable Auto on radio")
+                    return False
+                try:
+                    self.rounds = Rounds(load_settings(), own, dial, self.ft)
+                except ValueError as exc:
+                    self.fault(str(exc))
+                    return False
+                name = "cq"
+            self.queue_action(name, value, dial)
+            return True
+
+    def queue_action(self, name, value, dial):
+        self.offset_sent = False
+        hz = value.hz if self.rounds and value and self.ft.get("hold") else None
+        self.pending = name, value, dial, hz, time.monotonic() + 3
+
+    def live_rows(self, now):
+        return [
+            (m, max(now - when, time.time() - m.slot * self.spec.period))
+            for m, i, when in reversed(self.rows)
+            if self.latest_id - i < 48
+        ]
 
     def transmit(self, ws, now):
-        name, msg, dial, power, hz, deadline = self.pending
+        name, msg, dial, hz, deadline = self.pending
         p, f = self.panel, self.ft
         if (
             not self.control
@@ -346,17 +517,48 @@ class RemoteDigital:
             or dial != self.frequency
             or p.get("tune") != 0
             or p.get("tx") != 0
-            or any(
-                f.get(key, 1)
-                for key in ("cq", "tx", "sending", "hound", "nocall", "qso")
-            )
+            or any(f.get(key, 1) for key in ("sending", "hound", "nocall"))
             or f.get("gatherer")
-            or f.get("next")
-            or not 1 <= power <= 10
+            or (
+                ((f.get("tx", 1) and f.get("next")) or f.get("cq", 1))
+                and not (
+                    name != "cq"
+                    and self.owned
+                    and (
+                        (name == "reply" and not self.rounds)
+                        or (f.get("cq") and f.get("next", "").startswith("CQ "))
+                    )
+                )
+            )
         ):
             return self.fault("Check Remote control, RX, call and band")
-        if not 0 < p["pwr"] <= power:
-            return self.fault("Radio exceeds app power limit")
+        if not self.valid_power():
+            return self.fault("Check radio power (maximum 10 W)")
+        if name != "cq":
+            live = self.live_rows(now)
+            if (
+                msg is None
+                or msg.local_tx
+                or not any(m is msg for m, _, _ in self.rows)
+            ):
+                return self.fault("Select a recent received row")
+            # Remote keeps just 48 rows. Refresh an older CQ for the same station.
+            if msg.text.startswith("CQ "):
+                call = call_fields(msg)[0]
+                msg = next(
+                    (
+                        m
+                        for m, age in live
+                        if not m.local_tx and call and call_fields(m)[0] == call
+                    ),
+                    None,
+                )
+                if not msg or not msg.text.startswith("CQ "):
+                    return self.fault("Select a fresh CQ")
+            if not any(
+                m is msg and age < (120 if self.rounds else 90) for m, age in live
+            ):
+                return self.fault("Select a recent received row")
         if hz is not None and not 200 <= hz <= 2800:
             return self.fault("Invalid TX frequency")
         if hz is not None and f.get("txf") != hz:
@@ -367,19 +569,16 @@ class RemoteDigital:
         cmd = "ft8 cq"
         if name != "cq":
             row_id = next(
-                (
-                    i
-                    for m, i, when in self.rows
-                    if m is msg and not m.local_tx and now - when < 60
-                ),
+                (i for m, i, when in self.rows if m is msg),
                 None,
             )
             if not row_id:
                 return self.fault("Select a recent received row")
             cmd = f"ft8 reply {row_id}"
-        self.limit = power
+        self.limit = p["pwr"]
         self.owned = True
         self.tone_start = None
+        self.started = None
         self.armed_at = now
         self.armed_dial = dial
         self.pending = None
@@ -393,15 +592,64 @@ class RemoteDigital:
         if now - self.last_ping > 5:
             ws.send("ping")
             self.last_ping = now
+        if self.offset is not None:
+            if self.offset_ok():
+                ws.send(f"ft8 txfreq {self.offset}")
+            self.offset = None
+        a = self.rounds
+        if a and (
+            not self.control
+            or not self.may_tx
+            or not self.ready
+            or self.frequency != a.dial
+            or not f.get("auto")
+            or f.get("hound")
+            or f.get("nocall")
+            or not self.valid_power()
+            or p.get("tune")
+            or radio_identity.station_for(self.host).get("callsign") != a.own
+        ):
+            return self.fault("Auto CQ stopped · check radio")
         if self.stop_due is not None:
+            if a and a.resume and now >= a.resume:
+                return self.fault("Stop not confirmed · check radio")
             if self.control and now >= self.stop_due:
                 ws.send("ft8 stop")
                 self.stop_due = now + 1
                 self.status = "Stop requested · check radio"
             return
+        if a and a.resume is not None:
+            if self.active or self.sending or f.get("tx"):
+                return self.fault("Unexpected TX during Auto CQ")
+            # Process an incoming answer as soon as it decodes. Waiting for
+            # the fallback deadline can miss the next eligible transmit slot.
+            fresh = [
+                (m, i, max(now - when, time.time() - m.slot * self.spec.period))
+                for m, i, when in reversed(self.rows)
+                if self.latest_id - i < 48 and i > a.after_id
+            ]
+            msg = a.response(fresh, self.spec.period)
+            if msg:
+                call = call_fields(msg)[0]
+                a.queue.pop(call, None)
+                a.begin("logged" if call in a.completed else "exchange", call)
+            elif now < a.resume:
+                self.status = "Auto CQ · listening"
+                return
+            elif f.get("next"):
+                return self.fault("Review queued answer on radio")
+            else:
+                msg = a.choose(self.live_rows(now), self.worked)
+            if msg is False:
+                self.rounds = None
+                return
+            self.queue_action("reply" if msg else "cq", msg, a.dial)
         if self.owned:
+            if not self.sending and self.valid_power():
+                self.limit = p["pwr"]
             if (
-                not 0 < p.get("pwr", 0) <= self.limit
+                not self.valid_power()
+                or p.get("pwr") > self.limit
                 or not self.may_tx
                 or p.get("tune") != 0
                 or not self.control
@@ -535,6 +783,7 @@ class RemoteDigital:
         finally:
             if self.active or self.radio_state.get("ptt"):
                 self.radio_state["tx_fault"] = "Check radio now. Stop not confirmed"
+            self.rounds = None
             self.control = False
             self.stop.set()
 
@@ -544,7 +793,7 @@ class RemoteDigital:
 
         with self.lock:
             rows = list(self.waterfall)[-height:]
-        if not rows or time.monotonic() - rows[-1][0] > 3:
+        if not rows or (not self.sending and time.monotonic() - rows[-1][0] > 3):
             return None
         _, lo, hi, data = rows[-1]
         key = rows[-1][0], width, height, self.ft.get("txf")
@@ -591,6 +840,7 @@ def radio_panel(host, port, done, scope, frequency, state, take_tune, take_comma
     """Paired Radio/CW controls, independent of the TCI speaker stream."""
     from radio import MIN_HZ, MAX_HZ, spectrum, LINK_ERRORS
 
+    radio_identity.refresh(host)
     modes = {0: 0, 1: 2, 2: 6, 3: 4, 5: 7, 7: 5}
     try:
         with contextlib.closing(connect(host, port)) as ws:

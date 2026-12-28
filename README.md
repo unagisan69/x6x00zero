@@ -36,9 +36,35 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   Cardputer uses W to toggle the waterfall and Tab for the menu.
 - Set your licensed call, grid, power, retries, Auto and Hold **on the radio**.
   Verify dial, antenna, TX offset, band permissions, time and station identity.
-  Local callsign and grid are for maps and logs. The saved app power limit
-  blocks starts above that setting (default 1 W). Auto offset leaves the
-  radio's offset unchanged. An explicit offset changes the radio setting.
+  The app reads the callsign and grid from the radio’s /ft8 page on connection
+  and when opening settings. Reconnect after changing identity. Offline maps
+  and logs may use previous local settings. TX uses the live radio power,
+  up to the lower of the reported hardware maximum and 10 W.
+  **Set** is the configured power. The TX meter shows measured output.
+  OpenX6X00 v0.3.14 limits digital playback to 7 W and can apply a lower
+  battery limit. The app never writes the power setting.
+  Click the waterfall on desktop or use Z/C with the waterfall visible on
+  Cardputer to move the offset in RX. During TX the last waterfall stays
+  visible and frequency changes are ignored.
+- **Auto CQ** requires Auto enabled on the radio and a readable identity.
+  The defaults are two CQs, then up to five different stations in decreasing
+  signal strength, two calls each. The app allows a receive period after
+  the last attempt. Only the most recent 48 firmware rows are addressable.
+  CQ candidates expire after 90 seconds and up to 16 queued callers after
+  120 seconds. After a contact or stalled exchange, callers take priority
+  over a new round. Change limits and indefinite operation in digital settings.
+  Set firmware retries at least as high as the desired attempts per stage
+  (default four). Lower radio limits can end a stage earlier.
+  Use **Stop Auto CQ** or the app’s Stop shortcut to cancel a session,
+  including between rounds when the radio may already show TX off.
+- Use **Reply / continue** on a recent message addressed to you to take
+  over from Auto CQ in receive. This ends automatic rounds. If a station
+  repeats its R-report in the receive window after your RR73, Auto CQ
+  can answer again within the exchange-attempt limit.
+- **Log** opens the radio's read-only /api/logs view. Switch to Local log
+  for entries created on this device. Local uploads and exports stay
+  separate. The radio handles its Wavelog submissions. A saved notification
+  confirms a firmware log event, not acceptance by Wavelog.
 - **Call CQ** and **Call selected** start the radio's own exchange. The
   firmware may repeat automatically, including after a disconnect. Supervise
   the radio. Use Space on Cardputer or Ctrl+Space on desktop to request Stop.
@@ -52,8 +78,9 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
 - An X6100 running OpenX6X00 v0.3.14 completed a single 5 W FT8 CQ on
   40 m and returned to RX. Its audio watchdog had interrupted an earlier
   attempt. After a restart, pair again if Remote rejects the saved session
-  and check for live decodes before transmitting. Independent reception,
-  a full contact, FT4 TX and X6200 hardware remain unverified.
+  and check for live decodes before transmitting. An operator confirmed a complete FT8
+  contact and Wavelog upload on macOS with 0.4.0. The 0.4.1 retry changes
+  were tested in simulation. FT4 TX and X6200 hardware remain unverified.
 
 Map uses PSK Reporter and local decodes. Online reports, updates and optional
 QRZ/Wavelog sync need internet access. Log supports manual entry, ADIF import

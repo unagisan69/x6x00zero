@@ -49,6 +49,11 @@ DEFAULTS = {
 
 
 def load_settings():
+    from radio_identity import current
+    return {**_local_settings(), **current()}
+
+
+def _local_settings():
     try:
         values = json.loads((directory() / "ft8.json").read_text())
         return {**DEFAULTS, **{k: v for k, v in values.items() if k in DEFAULTS}}
@@ -99,6 +104,10 @@ def validate_station(settings):
 
 
 def save_settings(values):
+    from radio_identity import current
+    if current():
+        local = _local_settings()
+        values = {**values, "callsign":local["callsign"], "grid":local["grid"]}
     directory().mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(mode="w", dir=directory(), delete=False) as f:
         try:
@@ -128,7 +137,7 @@ def request(url, data, form=False):
                 "application/x-www-form-urlencoded" if form else "application/json"
             ),
             "Accept": "application/json",
-            "User-Agent": "x6x00zero/0.3.0",
+            "User-Agent": "x6x00zero/0.4.1",
         },
     )
     with urllib.request.urlopen(req, timeout=10) as response:

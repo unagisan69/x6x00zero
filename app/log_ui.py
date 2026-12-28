@@ -104,6 +104,9 @@ class LogScreens(SettingsScreens):
         self.owns_book = book is None
 
     def browser(self):
+        from radio_log import RadioLog
+        radio = RadioLog()
+        use_radio = True
         selected, search, status = 0, "", ""
         painted = None
         next_refresh = 0
@@ -113,7 +116,9 @@ class LogScreens(SettingsScreens):
                 if now >= next_refresh:
                     # Four rows per page; imports are visible while sync runs.
                     offset = selected // 4 * 4
-                    rows, total = self.book.page(offset, 4, search)
+                    if use_radio:
+                        radio.refresh()
+                    rows, total = (radio if use_radio else self.book).page(offset, 4, search)
                     selected = min(selected, max(0, total - 1))
                     if offset != selected // 4 * 4:
                         continue
@@ -122,6 +127,8 @@ class LogScreens(SettingsScreens):
                         if self.book.contact_sync.thread is not None
                         else status
                     )
+                    if use_radio:
+                        current_status = radio.status + " · Tab for local"
                     state = (rows, total, selected, search, current_status)
                     if state != painted:
                         self.display.present(
@@ -153,20 +160,27 @@ class LogScreens(SettingsScreens):
                         choice = self.select(
                             "Logbook",
                             [
-                                "New entry",
+                                "New local entry",
                                 "Sync logs",
                                 "Search callsign",
                                 "Station & logging",
-                                "Export log",
+                                "Export local log",
                                 "Edit selected",
                                 "Delete selected",
                                 "Import ADIF file",
+                                "Local log" if use_radio else "Radio log",
                                 "Back",
                             ],
-                            f"{total:,} onboard contacts",
+                            f"{total:,} contacts",
                         )
-                        if choice == 0:
+                        if choice == 8:
+                            use_radio = not use_radio
+                            selected, search, status = 0, "", ""
+                            if use_radio:
+                                radio.refresh(True)
+                        elif choice == 0:
                             if self.new_entry():
+                                use_radio = False
                                 selected, search, status = (
                                     0,
                                     "",
@@ -203,7 +217,9 @@ class LogScreens(SettingsScreens):
                                     self.message("Export failed", str(error))
                         elif choice in (5, 6) and rows:
                             qso = rows[selected - offset]
-                            if choice == 5:
+                            if use_radio:
+                                self.message("Radio log", "Edit or delete on OpenX6X00")
+                            elif choice == 5:
                                 self.new_entry(editing=qso)
                             elif self.select("Delete onboard contact", ["Delete " + qso["call"], "Cancel"], "Remote copies stay unchanged") == 0:
                                 try:
@@ -228,7 +244,7 @@ class LogScreens(SettingsScreens):
 
     def detail(self, qso):
         while True:
-            states = self.book.delivery_states(qso["id"])
+            states = {"Radio":"OpenX6X00"} if qso.get("source") == "radio" else self.book.delivery_states(qso["id"])
             image, draw = self.frame(
                 qso["call"],
                 f"{qso.get('mode','FT8')} · {qso['band']} · "

@@ -118,7 +118,7 @@ class RemoteTests(unittest.TestCase):
             "role view 0 -",
             "role operate 0 test",
             "ctl none 0",
-            "state " + json.dumps(dict(self.panel, pwr=6)),
+            "state " + json.dumps(dict(self.panel, pwr=11)),
         ):
             self.rx.receive("role operate 1 test")
             self.rx.receive("ctl browser test 1")
@@ -141,6 +141,302 @@ class RemoteTests(unittest.TestCase):
         other.receive("ft8 " + json.dumps(self.f))
         other.receive("m -80")
         self.assertTrue(other.ready)
+
+    def test_live_power_and_idle_tx_enable(self):
+        self.settings.return_value["tx_power_w"] = 1
+        self.rx.receive("pwrmax 100")
+        self.rx.receive("state " + json.dumps(dict(self.panel, pwr=10)))
+        self.update(tx=1, qso=1)
+        self.row()
+        self.rx.action("call_selected", self.rx.rows[0][0], 7074000)
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 124")
+        self.assertEqual(self.rx.limit, 10)
+
+    def test_expired_selection_refreshes_same_station(self):
+        self.row()
+        msg = self.rx.rows[0][0]
+        self.rx.receive(
+            "ft8r "
+            + json.dumps(
+                dict(
+                    x=time.strftime("%H:%M:%S", time.gmtime()) + " CQ W1AW FN31",
+                    t=3,
+                    id=201,
+                    f=901,
+                    snr=-4,
+                )
+            )
+        )
+        self.rx.action("call_selected", msg, 7074000)
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 201")
+
+    def test_tx_freezes_waterfall_and_discards_clicks(self):
+        r = self.rx
+        r.receive(struct.pack("<4H", 65533, 32, 100, 2900) + bytes(32))
+        self.assertTrue(r.set_offset(fraction=0.25))
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 txfreq 800")
+        self.assertTrue(r.set_offset(step=10))
+        self.update(sending=1)
+        self.tick()
+        self.assertFalse(r.set_offset(step=-10))
+        now, *data = r.waterfall.pop()
+        r.waterfall.append((now - 8, *data))
+        self.assertIsNotNone(r.strip(320, 64))
+        self.update(sending=0)
+        self.tick()
+        self.assertEqual(self.ws.send.call_count, 1)
+
+    def auto_start(self):
+        cfg = patch(
+            "radio_identity.station_for",
+            return_value={"callsign": "K1ABC", "grid": "FN42"},
+        )
+        cfg.start()
+        self.addCleanup(cfg.stop)
+        self.update(auto=1)
+        self.rx.action("auto_cq", dial=7074000)
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 cq")
+        self.update(cq=1, tx=1, next="CQ K1ABC FN42")
+
+    def send_slot(self):
+        self.update(sending=1)
+        self.rx.tone_start -= self.rx.spec.duration
+        self.update(sending=0)
+        self.tick()
+
+    def test_auto_round_listens_then_calls_once_and_stop_cancels(self):
+        self.auto_start()
+        self.send_slot()
+        self.ws.send.assert_called_once_with("ft8 cq")
+        self.send_slot()
+        self.ws.send.assert_called_with("ft8 stop")
+        self.update(tx=0, cq=0, next="")
+        self.row()
+        self.tick()
+        self.assertEqual(self.ws.send.call_count, 2)
+        self.rx.rounds.resume = time.monotonic()
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 124")
+        self.update(tx=1, next="W1AW K1ABC FN42")
+        self.rx.stop_tx()
+        self.tick()
+        self.assertFalse(self.rx.auto_active)
+        self.ws.send.assert_called_with("ft8 stop")
+
+    def test_auto_aborts_on_control_loss(self):
+        self.auto_start()
+        self.rx.receive("ctl none 0")
+        self.tick()
+        self.assertFalse(self.rx.auto_active)
+        self.ws.send.assert_called_once_with("ft8 cq")
+
+    def test_auto_targets_and_queue(self):
+        from native_auto import Rounds
+        from ft8 import Message
+
+        a = Rounds({}, "K1ABC", 7074000, {})
+        rows = [
+            (Message(1, 700, text, snr), 10)
+            for text, snr in [
+                ("W2XYZ N3ABC -05", -1),
+                ("CQ N3ABC FM19", 5),
+                ("CQ W1AW FN31", -5),
+                ("CQ K2ABC FN20", -8),
+            ]
+        ]
+        self.assertIs(a.choose(rows, set()), rows[2][0])
+        self.assertIs(a.choose(rows, set()), rows[3][0])
+        self.assertIs(a.choose(rows, set()), False)
+        a.observe({"next": "K2ABC K1ABC FN42"})
+        a.observe({"next": "K2ABC K1ABC R-05"})
+        self.assertEqual([a.sent() for _ in range(4)], [False, False, False, True])
+        m = Message(2, 900, "K1ABC W1AW -05", -4)
+        a.hear(m)
+        a.observe({"logged": "K2ABC", "logged_s": 0})
+        self.assertIn("K2ABC", a.completed)
+        self.assertIs(a.choose([(m, 15)], set()), m)
+
+    def test_station_from_firmware(self):
+        import radio_identity
+
+        with patch.object(radio_identity, "HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = (
+                b'const MYCALL = "k1abc".toUpperCase(), MYGRID = "fn42".toUpperCase();'
+            )
+            self.assertEqual(
+                radio_identity.read("test.local"), dict(callsign="K1ABC", grid="FN42")
+            )
+            response.read.return_value = b"not a station"
+            with self.assertRaises(ValueError):
+                radio_identity.read("test.local")
+
+    def test_ft4_auto_stop_during_listening_no_restart(self):
+        self.rx = RemoteDigital("FT4")
+        r = self.rx
+        r.last_ping = time.monotonic()
+        for frame in ("role operate 1 test", "ctl browser test 1", "m -85"):
+            r.receive(frame)
+        r.receive("state " + json.dumps(dict(self.panel, app="FT4", freq=7047500)))
+        self.update(auto=1, proto=0, slot=7500)
+        self.settings.return_value.update(auto_indefinite=True, auto_cq_count="1")
+        with patch("radio_identity.station_for", return_value={"callsign": "K1ABC"}):
+            r.action("auto_cq", dial=7047500)
+            self.tick()
+            self.update(cq=1, tx=1, next="CQ K1ABC FN42")
+            self.send_slot()
+            self.ws.send.assert_called_with("ft8 stop")
+            self.update(tx=0, cq=0, next="")
+            self.assertIsNotNone(r.rounds.resume)
+            r.action("stop")
+            self.tick()
+            self.assertFalse(r.auto_active)
+            self.assertEqual(self.ws.send.call_count, 2)
+
+    def test_final_rx_caller_with_disabled_tx(self):
+        self.settings.return_value.update(auto_cq_count="1")
+        self.auto_start()
+        self.send_slot()
+        self.update(tx=0, cq=0, next="")
+        self.rx.receive(
+            "ft8r "
+            + json.dumps(
+                dict(
+                    x=time.strftime("%H:%M:%S", time.gmtime()) + " K1ABC W1AW FN31",
+                    t=4,
+                    id=60,
+                    f=710,
+                    snr=-10,
+                )
+            )
+        )
+        self.update(next="W1AW K1ABC -10", qso=1)
+        self.rx.rounds.resume = time.monotonic()
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 60")
+        self.assertEqual(self.rx.rounds.phase, "exchange")
+
+    def test_radio_stop_cancels_auto(self):
+        self.auto_start()
+        self.update(tx=0, cq=0, next="")
+        self.tick()
+        self.assertFalse(self.rx.auto_active)
+        self.ws.send.assert_called_once_with("ft8 cq")
+
+    def test_firmware_power_ceiling(self):
+        self.rx.receive("pwrmax 40")
+        self.rx.action("cq", dial=7074000)
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.assertIn("tx_fault", self.rx.radio_state)
+
+    def directed(self, num, text):
+        self.rx.receive(
+            "ft8r "
+            + json.dumps(
+                dict(
+                    x=time.strftime("%H:%M:%S", time.gmtime()) + " " + text,
+                    t=4,
+                    id=num,
+                    f=863,
+                    snr=-7,
+                )
+            )
+        )
+        return self.rx.rows[-1][0]
+
+    def test_direct_response_immediately_after_second_cq(self):
+        self.auto_start()
+        self.send_slot()
+        self.send_slot()
+        self.update(cq=0, tx=0, next="")
+        self.directed(200, "K1ABC W1AW FN31")
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 200")
+        self.assertIsNone(self.rx.rounds.resume)
+
+    def test_repeated_report_after_logged_rr73(self):
+        self.auto_start()
+        self.update(cq=0, tx=1, next="W1AW K1ABC RR73")
+        self.update(logged="W1AW", logged_s=0)
+        self.send_slot()
+        self.update(tx=0, next="")
+        self.assertIn("W1AW", self.rx.rounds.completed)
+        self.directed(201, "K1ABC W1AW R-18")
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 201")
+        self.update(tx=1, next="W1AW K1ABC RR73", logged_s=16)
+        self.send_slot()
+        self.update(tx=0, next="")
+        self.tick()
+        self.ws.send.assert_called_with("ft8 stop")
+        self.assertEqual(self.rx.qso_revision, 1)
+        self.assertEqual(self.rx.saved_qso["call"], "W1AW")
+        self.assertEqual(self.rx.saved_qso["source"], "radio")
+        self.assertEqual(self.rx.rounds.rr73_counts["W1AW"], 2)
+
+    def test_manual_reply_takes_over_auto_in_rx_only(self):
+        self.auto_start()
+        msg = self.directed(220, "K1ABC W1AW R-18")
+        self.update(sending=1)
+        self.assertFalse(self.rx.action("reply", msg, 7074000))
+        self.rx.tone_start -= 13
+        self.update(sending=0)
+        self.assertTrue(self.rx.action("reply", msg, 7074000))
+        self.tick()
+        self.assertFalse(self.rx.auto_active)
+        self.ws.send.assert_called_with("ft8 reply 220")
+
+    def test_old_log_on_connect_is_silent(self):
+        self.rx.ft = {}
+        self.update(logged="W1AW", logged_s=1)
+        self.update(logged_s=2)
+        self.assertEqual(self.rx.qso_revision, 0)
+        self.update(logged="W2ABC", logged_s=0)
+        self.update(logged_s=1)
+        self.assertEqual(self.rx.qso_revision, 1)
+
+    def test_read_only_radio_log(self):
+        import radio_log
+
+        with patch.object(radio_log, "HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            row = dict(
+                file="day.adi",
+                n=1,
+                call="W1AW",
+                qso_date="20261227",
+                time_on="045445",
+                freq="7.074000",
+                mode="FT8",
+                band="40m",
+                station_callsign="K1ABC",
+                gridsquare="FN31",
+                rst_sent="-07",
+                rst_rcvd="-18",
+            )
+            response.read.return_value = json.dumps(
+                {
+                    "qsos": [
+                        row,
+                        dict(row, n=2, mode="MFSK", submode="FT4", time_on="050000"),
+                        {},
+                    ]
+                }
+            )
+            rows, skipped = radio_log.fetch("test.local")
+            connection.return_value.request.assert_called_once_with("GET", "/api/logs")
+            self.assertEqual(skipped, 1)
+            self.assertEqual([r["mode"] for r in rows], ["FT4", "FT8"])
+            self.assertEqual(rows[1]["dial"], 7074000)
+            self.assertEqual(rows[1]["received"], "-18")
+            self.assertEqual(rows[1]["own_call"], "K1ABC")
 
     def test_private_pairing(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(

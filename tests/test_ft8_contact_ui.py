@@ -419,9 +419,9 @@ class SelectedMenus(unittest.TestCase):
 
         keys = [33, 28]
         if manual:
-            keys = [33, 15] + [45] * 3 + [28]
+            keys = [33, 15] + [45] * 4 + [28]
         if sync:
-            keys = [15,45,28] + [45]*4 + [28,28,1,1,1]
+            keys = [15,45,45,28] + [45]*4 + [28,28,1,1,1]
         if initial not in (7074000, 14074000):
             keys = [28, 1] if choose else [15, 1]
         if manual:

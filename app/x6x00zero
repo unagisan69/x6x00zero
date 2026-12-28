@@ -1161,7 +1161,8 @@ def ft8_frame(
     transmitting=False,
     armed=False,
     meters=None,
-    power_set=10,
+    power_set=None,
+    visible_rows=11,
     fault=None,
     auto_active=False,
     auto_label="AUTO",
@@ -1173,7 +1174,7 @@ def ft8_frame(
     draw = ImageDraw.Draw(image)
     display.pointer_regions = [((228,151,311,169),[(15,1),(15,0)])]
     meters = meters or {}
-    rows = history.visible(11)
+    rows = history.visible(visible_rows)
     body_key = (callsign, history.start, history.selected,
                 tuple((m.key, m.snr) for m in rows),
                 (ready, status) if not rows else None)
@@ -1277,7 +1278,9 @@ def ft8_frame(
     BANDS = protocol(mode).bands
     band_name = next((name for name, hz in BANDS if hz == dial_hz), "")
     power = (f"{watts:.0f}W" if watts is not None else "—W") if transmitting else "RX"
-    label = " ".join(filter(None, (("FT4" if mode == "FT4" else ""), band_name, power)))
+    if not transmitting and power_set is not None:
+        power = f"Set {power_set:g}W"
+    label = " ".join(filter(None, (("FT4" if mode == "FT4" and not armed else ""), band_name, power)))
     draw.text((122 if armed or transmitting else 12, 152), label,
               font=display.fonts["small"], fill=WHITE if transmitting else MUTED)
     if fault and not recovering:
@@ -1357,6 +1360,9 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
         if not values[0]:
             return
     from native_remote import RemoteDigital
+    import radio_identity
+    from radio_log import RadioLog
+    radio_log = RadioLog()
     logbook = Logbook()
     rx = decoder = station = RemoteDigital(mode, logbook)
     settings = {**load_settings(), "digital_mode": spec.name}
@@ -1381,17 +1387,19 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
     manual_form = None
     manual_meta = None
     show_waterfall = False
+    show_radio_log = False
     map_reports = map_state = None
     map_info = False
     map_rows = []
     held = None
     next_repeat = 0
-    menu_items = ["Bands", "Settings", "Logging", "Record QSO", "Map", "Help", "Call CQ", "Call selected", "Stop TX", "Back"]
+    menu_items = ["Auto CQ", "Bands", "Settings", "Logging", "Record QSO", "Map", "Help", "Call CQ", "Call selected", "Reply / continue", "Stop TX", "Back"]
     log_items = [
         "Wavelog",
         "QRZ",
         "Test connections",
         "Sync pending",
+        "Radio log",
         "Local log",
         "Sync Log",
         "Back",
@@ -1404,8 +1412,11 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
             ("Hide worked band/mode", "hide_worked"),
             ("Sync Log", "sync_log"),
             ("Show all decodes", "show_all_decodes"),
-            ("Power W (1-10)", "tx_power_w"),
-            ("TX Hz / Auto", "tx_hz"),
+            ("CQ calls per round", "auto_cq_count"),
+            ("CQ targets", "auto_target_count"),
+            ("Calls per target", "auto_target_attempts"),
+            ("Exchange attempts", "auto_exchange_attempts"),
+            ("Auto CQ indefinitely", "auto_indefinite"),
         ],
         "wavelog": [
             ("API URL", "wavelog_url"),
@@ -1503,6 +1514,9 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     band_required = True
                     panel = None
                     band = min(range(len(bands)), key=lambda i: abs(bands[i][1]-rx.frequency))
+            settings.update(radio_identity.station_for(getattr(rx,"host",None)))
+            rounds = getattr(rx,"rounds",None)
+            menu_items[0] = ("Stop Auto CQ" + (f" ({len(rounds.queue)})" if rounds.queue else "")) if rounds else "Auto CQ"
             messages, status, progress = decoder.snapshot()
             if map_reports is not None:
                 map_reports.add_decodes(messages, dial, mode)
@@ -1570,6 +1584,8 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     if panel == "menu" and history.current() is not None:
                         title = "Selected decode"
                         subtitle = message_country(history.current()) + " · " + history.current().text
+                    if panel == "local" and show_radio_log:
+                        title, subtitle = "Radio log", radio_log.status
                     if panel == "manual":
                         subtitle = "Review exchanged reports, then save"
                     if panel == "sync":
@@ -1584,12 +1600,12 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                             "↑: previous decode" if runtime_target()=="desktop" else "F / Fn+F: previous decode",
                             "↓: next decode" if runtime_target()=="desktop" else "X / Fn+X: next decode",
                             "Gold rows: your callsign",
-                            "W waterfall · Space stops TX",
+                            "W waterfall · Z/C ±10 Hz · Space stop",
                         ]
                     elif panel == "local":
                         items = [
-                            f"{time.strftime('%m/%d %H:%M',time.gmtime(q['end']))} {q['call']} {q['band']}"
-                            for q in logbook.recent()
+                            f"{time.strftime('%m/%d %H:%M',time.gmtime(q['end']))} {q['call']} {q['band']} {q.get('mode','')} {q.get('sent','')}/{q.get('received','')}"
+                            for q in (radio_log.rows if show_radio_log else logbook.recent())
                         ] or ["No completed contacts"]
                     else:
                         items = []
@@ -1678,14 +1694,15 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                         dial_hz=dial,
                         mode=mode,
                         meters=rx.radio_state,
-                        power_set=int(rx.radio_state.get("power", settings["tx_power_w"])),
+                        power_set=rx.radio_state.get("power"),
+                        visible_rows=6 if show_waterfall else 11,
                         fault=rx.radio_state.get("tx_fault"),
                     )
                 if show_waterfall and panel is None and band is None and not rx.radio_state.get("tx_fault"):
                     strip = rx.strip(320, 63)
                     if strip:
                         image.paste(strip, (0, 81))
-                if now < toast_until and not rx.radio_state.get("tx_fault"):
+                if now < toast_until and not rx.radio_state.get("tx_fault") and not (show_waterfall and getattr(rx,"sending",False)):
                     warning = any(word in toast.lower() for word in ("failed", "error", "lost", "not confirmed", "timed out", "unavailable", "blocked"))
                     image = notice_popup(display, image, "Attention" if warning else "x6x00zero", toast, warning=warning)
                 if saved_qso and now < qso_until and not rx.radio_state.get("tx_fault"):
@@ -1707,6 +1724,9 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                 if pressed == 1 and key == 57 and not editing:
                     stop_tx()
                     notify("Stop requested · check RX")
+                    continue
+                if show_waterfall and panel is None and band is None and key in (44,46) and pressed:
+                    rx.set_offset(step=-10 if key == 44 else 10)
                     continue
                 if key == 17 and pressed == 1 and not editing and panel is None and hasattr(rx, "waterfall"):
                     show_waterfall = not show_waterfall
@@ -1757,16 +1777,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                 and not settings["wavelog_url"].startswith("https://")
                             ):
                                 raise ValueError("API URL must use HTTPS")
-                            if field == "tx_power_w":
-                                maximum = profile.get("rated_power_w", 100)
-                                minimum = 1
-                                if int(editing_values[field]) < minimum:
-                                    raise ValueError(f"Radio minimum is {minimum} W")
-                                if int(editing_values[field]) > maximum:
-                                    raise ValueError(f"Radio maximum is {maximum} W")
                             if panel != "manual":
-                                if str(settings["tx_hz"]).strip().lower() == "auto":
-                                    settings["tx_hz"] = "Auto"
                                 save_settings(settings)
                             editing = False
                         except ValueError as error:
@@ -1824,7 +1835,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                 len(log_items)
                                 if panel == "logging"
                                 else (
-                                    max(1, len(logbook.recent()))
+                                    max(1, len(radio_log.rows if show_radio_log else logbook.recent()))
                                     if panel == "local"
                                     else 3 if panel == "sync" else 4 if panel == "help" else len(fields[panel])
                                 )
@@ -1834,17 +1845,27 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     elif key == 28 and pressed == 1:
                         if panel == "menu":
                             action = menu_items[choice]
-                            if action == "Stop TX":
+                            if choice == 0:
+                                if rx.auto_active:
+                                    stop_tx()
+                                elif ready and dial:
+                                    station.action("auto_cq", None, dial)
+                                else:
+                                    notify("Connect and choose a band first")
+                                panel = None
+                            elif action == "Stop TX":
                                 stop_tx()
                                 panel = None
-                            elif action in ("Call CQ", "Call selected"):
-                                selected = history.current() if action == "Call selected" else None
+                            elif action in ("Call CQ", "Call selected", "Reply / continue"):
+                                selected = history.current() if action != "Call CQ" else None
                                 if not ready or not dial:
                                     notify("Connect and choose a band first")
-                                elif action == "Call selected" and selected is None:
+                                elif action != "Call CQ" and selected is None:
                                     notify("Highlight a decode first")
                                 else:
-                                    station.action("cq" if selected is None else "call_selected", selected, dial)
+                                    command = {"Call CQ":"cq","Call selected":"call_selected","Reply / continue":"reply"}[action]
+                                    if station.action(command, selected, dial) is False:
+                                        notify(station.status)
                                     panel = None
                             elif action == "Map":
                                 show_map()
@@ -1857,6 +1878,8 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                 panel = None
                             elif action == "Settings":
                                 stop_tx()
+                                if getattr(rx, "host", None):
+                                    radio_identity.refresh(rx.host)
                                 show_panel("station")
                             elif action == "Logging":
                                 show_panel("logging")
@@ -1904,7 +1927,10 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                 ).start()
                             elif action == "Sync pending":
                                 logbook.sync()
-                            elif action == "Local log":
+                            elif action in ("Local log", "Radio log"):
+                                show_radio_log = action == "Radio log"
+                                if show_radio_log:
+                                    radio_log.refresh(True)
                                 show_panel("local")
                             elif action == "Sync Log":
                                 show_panel("sync")
@@ -1935,6 +1961,8 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                 else:
                                     original = manual_form[field]
                                     editing = True
+                            elif field in ("callsign", "grid"):
+                                notify("Set call and grid on radio")
                             elif field == "sync_log":
                                 show_panel("sync")
                             elif isinstance(settings[field], bool):

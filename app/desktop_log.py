@@ -14,16 +14,23 @@ from desktop_theme import BG, PANEL, MUTED, RED
 class DesktopLog:
     def build_log(self):
         tk, ttk = self.tk, self.ttk
+        from radio_log import RadioLog
+        self.radio_log = RadioLog()
+        self.log_source = tk.StringVar(value="Radio log")
         frame = self.frames["log"]
         bar = ttk.Frame(frame)
         bar.pack(fill="x", pady=(0, 10))
+        source = ttk.Combobox(bar, textvariable=self.log_source, values=("Radio log", "Local log"), state="readonly", width=11)
+        source.pack(side="left", padx=(0, 8))
+        source.bind("<<ComboboxSelected>>", self.change_log_source)
+        self.button(bar, "Refresh", lambda: self.refresh_log(force=True)).pack(side="left", padx=4)
         self.button(
-            bar, "+ New entry", self.manual_dialog, style="Accent.TButton"
+            bar, "+ Local entry", self.manual_dialog, style="Accent.TButton"
         ).pack(side="left")
         self.button(bar, "Edit", self.edit_contact).pack(side="left", padx=4)
         self.button(bar, "Delete", self.delete_contact).pack(side="left", padx=4)
         self.button(bar, "Import…", self.import_log).pack(side="left", padx=4)
-        self.button(bar, "Export…", self.export_log).pack(side="left", padx=4)
+        self.button(bar, "Export local…", self.export_log).pack(side="left", padx=4)
         bar = ttk.Frame(frame)
         bar.pack(fill="x", pady=(0, 10))
         self.search = tk.StringVar()
@@ -39,7 +46,7 @@ class DesktopLog:
             state="readonly",
             width=10,
         ).pack(side="right")
-        self.button(bar, "Sync log", self.sync_log).pack(side="right", padx=8)
+        self.button(bar, "Sync local", self.sync_log).pack(side="right", padx=8)
         self.log_tree = self.table(
             frame,
             (
@@ -99,13 +106,19 @@ class DesktopLog:
         self.button(bottom, "Retry uploads", self.book.sync).pack(side="right")
         self.log_status = self.label(frame, "", style="Muted.TLabel")
         self.log_status.pack(fill="x", pady=(8, 0))
+
+    def change_log_source(self, event=None):
+        self.log_offset = 0
         self.refresh_log(force=True)
 
     def selected_contact(self):
         selected = self.log_tree.selection()
         if not selected:
             raise ValueError("Select a log entry first")
-        return self.log_rows[selected[0]]
+        row = self.log_rows[selected[0]]
+        if row.get("source") == "radio":
+            raise ValueError("Edit or delete radio entries on OpenX6X00")
+        return row
 
     def edit_contact(self):
         self.manual_dialog(editing=self.selected_contact())
@@ -177,8 +190,17 @@ class DesktopLog:
         if not force and now - self.last_log < 1:
             return
         self.last_log = now
-        rows, total = self.book.page(self.log_offset, 100, self.search.get())
-        key = (rows, total, self.log_offset)
+        source = self.book
+        prefix = ""
+        if hasattr(self, "log_source") and self.log_source.get() == "Radio log":
+            source = self.radio_log
+            source.refresh(force)
+            prefix = source.status + " · "
+        rows, total = source.page(self.log_offset, 100, self.search.get())
+        if total <= self.log_offset and self.log_offset:
+            self.log_offset = 0
+            rows, total = source.page(0, 100, self.search.get())
+        key = (rows, total, self.log_offset, prefix)
         if not force and key == getattr(self, "log_key", None):
             return
         self.log_key = key
@@ -210,7 +232,7 @@ class DesktopLog:
         if selected and selected[0] in self.log_rows:
             self.log_tree.selection_set(selected[0])
         self.log_count.configure(
-            text=f"{total:,} contacts  ·  {self.log_offset+1 if total else 0}–{min(total,self.log_offset+100)}"
+            text=prefix + f"{total:,} contacts  ·  {self.log_offset+1 if total else 0}–{min(total,self.log_offset+100)}"
         )
 
     def export_log(self):
@@ -279,7 +301,7 @@ class DesktopLog:
             ),
             (
                 "Uploads",
-                " · ".join(
+                "Managed by OpenX6X00" if q.get("source") == "radio" else " · ".join(
                     f"{k}: {v}" for k, v in self.book.delivery_states(q["id"]).items()
                 )
                 or "Onboard only",

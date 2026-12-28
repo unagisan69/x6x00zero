@@ -1,3 +1,21 @@
+# x6x00zero 0.4.1
+
+Handle direct replies as soon as they arrive after the second CQ. Allow
+a fresh repeated R-report to request another RR73 within the attempt limit.
+Add manual Reply / continue, move Auto CQ beside Call CQ, resume following
+at the bottom of the desktop list and notify on new firmware log events.
+Read the OpenX6X00 radio log separately from device-local uploads. Label
+configured power separately from the TX meter.
+
+# x6x00zero 0.4.0 (local preview)
+
+Read the radio's call and grid, follow its power setting, keep the waterfall
+visible during TX and allow offset changes in receive. Refresh selected CQ
+rows against the firmware reply history and allow calls when TX is enabled
+but idle. Add supervised Auto CQ rounds for FT8 and FT4 with configurable
+limits and a caller queue. The radio handles exchange timing and logging.
+Auto CQ has only been tested with simulated radio events.
+
 # x6x00zero 0.3.0
 
 Cardputer, Linux and macOS use the onboard FT8 and FT4 apps through

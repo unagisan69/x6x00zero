@@ -20,7 +20,6 @@ from ft8log import (
     Logbook,
     load_settings,
     save_settings,
-    validate_station,
     validate_digital,
     DIGITAL_LIMITS,
     report_text,
@@ -567,6 +566,11 @@ class DesktopApp(DesktopLog):
                 self.decode_tree.delete(*self.decode_tree.get_children())
                 self.decode_rows = {}
                 self.last_decodes = None
+        if view == "settings":
+            if self.sessions.station and self.sessions.station.auto_active:
+                self.sessions.stop_tx()
+            import radio_identity
+            radio_identity.refresh()
         self.safe(lambda: self.sessions.select_view(view))
         self.refresh_tabs()
         {
@@ -1152,8 +1156,10 @@ class DesktopApp(DesktopLog):
             "<<ComboboxSelected>>", lambda _: self.safe(self.change_ft8_band)
         )
         self.automation_buttons = {}
-        for label, action in (("Call CQ", "cq"), ("Call selected", "call_selected"), ("Clear TX warning", "clear_fault")):
-            self.button(bar, label, lambda a=action: self.ft8_action(a)).pack(side="left", padx=3)
+        auto = self.button(bar, "Auto CQ", lambda: self.ft8_action("auto_cq"))
+        auto.pack(side="left", padx=3)
+        self.automation_buttons["auto_cq"] = (auto, "Auto CQ")
+        self.button(bar, "Call CQ", lambda: self.ft8_action("cq")).pack(side="left", padx=3)
         self.style.configure(
             "ActiveMode.TButton", background="#285c43", foreground="#e0ffe9"
         )
@@ -1168,6 +1174,7 @@ class DesktopApp(DesktopLog):
         self.ft8_info.pack(fill="x", pady=(0, 8))
         self.native_strip = tk.Label(frame, borderwidth=0, highlightthickness=0)
         self.native_strip.pack(fill="x")
+        self.native_strip.bind("<Button-1>", self.change_offset)
         self.decode_tree = self.table(
             frame,
             ("utc", "hz", "message", "snr", "country"),
@@ -1187,10 +1194,13 @@ class DesktopApp(DesktopLog):
         self.decode_tree.bind("<Control-End>", lambda _: self.follow_decodes())
         footer = ttk.Frame(frame)
         footer.pack(fill="x", pady=(8, 0))
+        for label, action in (("Call Selected", "call_selected"), ("Reply / continue", "reply")):
+            self.button(footer, label, lambda a=action: self.ft8_action(a)).pack(side="left", padx=3)
         self.button(footer, "Record selected QSO", self.record_decode).pack(
             side="left", padx=6
         )
         self.button(footer, "Follow newest", self.follow_decodes).pack(side="left")
+        self.button(footer, "Clear warning", lambda: self.ft8_action("clear_fault")).pack(side="right")
         self.ft8_progress = ttk.Progressbar(frame, maximum=1)
         self.ft8_progress.pack(fill="x", pady=(9, 0))
 
@@ -1214,7 +1224,14 @@ class DesktopApp(DesktopLog):
             )
         return tree
 
+    def change_offset(self, event):
+        rx = self.sessions.rx
+        if getattr(rx, "native", False) is True:
+            rx.set_offset(fraction=event.x / max(1, self.native_strip.winfo_width()))
+
     def change_ft8_band(self):
+        if self.sessions.station and self.sessions.station.auto_active:
+            self.sessions.stop_tx()
         hz = next(
             hz for name, hz in self.sessions.bands() if name == self.ft8_band.get()
         )
@@ -1237,14 +1254,19 @@ class DesktopApp(DesktopLog):
             self.sessions.stop_tx()
             return
         self.sessions.action(action, message)
-        if action in ("reply", "call_selected"):
-            self.follow_decodes()
+        if message is not None:
+            if getattr(self.sessions.station, "native", False) is True:
+                self.reply_selection = message
+            else:
+                self.follow_decodes()
+
 
     def follow_decodes(self):
         self.decode_tree.selection_remove(*self.decode_tree.selection())
         children = self.decode_tree.get_children()
         if children:
             self.decode_tree.see(children[-1])
+            self.decode_tree.yview_moveto(1.0)
             self.decode_tree.focus(children[-1])
         return "break"
 
@@ -1419,8 +1441,6 @@ class DesktopApp(DesktopLog):
         fields = (
             ("Call sign", "callsign"),
             ("Maidenhead grid", "grid"),
-            ("Power limit (1–10 W)", "tx_power_w"),
-            ("TX frequency (Hz or Auto)", "tx_hz"),
         )
         for row, (label, key) in enumerate(fields):
             self.label(station, label, style="Muted.TLabel").grid(
@@ -1428,17 +1448,7 @@ class DesktopApp(DesktopLog):
             )
             var = tk.StringVar(value=str(settings[key]))
             self.station_vars[key] = var
-            widget = (
-                ttk.Combobox(
-                    station,
-                    textvariable=var,
-                    values=("Even", "Odd"),
-                    state="readonly",
-                    width=29,
-                )
-                if key == "cq_period"
-                else ttk.Entry(station, textvariable=var, width=32)
-            )
+            widget = ttk.Entry(station, textvariable=var, width=32, state="readonly")
             widget.grid(row=row, column=1, sticky="w", pady=7)
         for row, key, label in ((6, "qso_beep", "QSO saved beep"),):
             var = tk.BooleanVar(value=settings[key])
@@ -1454,7 +1464,7 @@ class DesktopApp(DesktopLog):
         )
         self.label(
             station,
-            "Local identity is for maps and logs. Set the transmitting callsign, grid, power and retries on the radio. Auto keeps its TX offset.",
+            "Set callsign, grid, power and retries on OpenX6X00. Connect to refresh identity. Click the waterfall during RX to move the TX marker.",
             style="Muted.TLabel",
             wraplength=780,
         ).grid(row=9, column=0, columnspan=3, sticky="w")
@@ -1462,12 +1472,20 @@ class DesktopApp(DesktopLog):
         display_options = ttk.Frame(digital)
         display_options.grid(row=0, column=0, sticky="nw", padx=(0, 36))
         automation = ttk.Frame(digital)
+        automation.grid(row=0, column=1, sticky="nw")
+        for row, (key, (label, low, high)) in enumerate(DIGITAL_LIMITS.items()):
+            if not key.startswith("auto_"):
+                continue
+            var = self.digital_vars[key] = tk.StringVar(value=settings[key])
+            self.label(automation, label).grid(row=row, column=0, sticky="w", pady=5)
+            ttk.Spinbox(automation, textvariable=var, from_=low, to=high, width=4).grid(row=row, column=1, padx=6)
         self.label(display_options, "Decode visibility", style="Muted.TLabel").pack(
             anchor="w", pady=(0, 12)
         )
         for key, label in (
             ("hide_worked", "Hide previous contacts on this band/mode"),
             ("show_all_decodes", "Show all decodes"),
+            ("auto_indefinite", "Auto CQ indefinitely"),
         ):
             variable = tk.BooleanVar(value=settings[key])
             self.digital_vars[key] = variable
@@ -1697,12 +1715,7 @@ class DesktopApp(DesktopLog):
         if self.sessions.armed:
             raise ValueError("Stop TX and tuning before saving station settings")
         settings = load_settings()
-        settings.update({k: v.get() for k, v in self.station_vars.items()})
-        settings["callsign"] = settings["callsign"].strip().upper()
-        settings["grid"] = settings["grid"].strip().upper()
-        validate_station(settings)
-        if int(settings["tx_power_w"]) > 10:
-            raise ValueError("Maximum power is 10 W")
+        settings["qso_beep"] = self.station_vars["qso_beep"].get()
         save_settings(settings)
         self.notify("Station settings saved")
 
@@ -1982,7 +1995,13 @@ class DesktopApp(DesktopLog):
         if not s.decoder:
             return
         if getattr(s.rx, "native", False) is True and hasattr(self, "native_strip"):
+            selected = getattr(self, "reply_selection", None)
+            if selected is not None and not s.rx.pending:
+                if s.rx.owned and not s.rx.radio_state.get("tx_fault") and self.selected_decode() is selected:
+                    self.follow_decodes()
+                self.reply_selection = None
             from PIL import ImageTk
+            self.native_strip.configure(cursor="arrow" if s.rx.sending else "crosshair")
             image = s.rx.strip(max(320, self.native_strip.winfo_width()), 66)
             if image:
                 self.native_strip.image = ImageTk.PhotoImage(image)
@@ -1990,11 +2009,12 @@ class DesktopApp(DesktopLog):
             else:
                 self.native_strip.configure(image="")
         messages = s.history.messages
-        key = tuple((m.key, m.snr) for m in messages)
+        key = tuple((m.key, m.snr, id(m)) for m in messages)
         if key != self.last_decodes:
             self.last_decodes = key
             selected = self.decode_tree.selection()
-            following = not selected and self.decode_tree.yview()[1] >= 0.98
+            # A selected row can survive scrolling back to the bottom.
+            following = not self.decode_rows or self.decode_tree.yview()[1] >= 0.99999
             position = self.decode_tree.yview()[0]
             wanted = []
             new = {}
@@ -2041,9 +2061,9 @@ class DesktopApp(DesktopLog):
             self.decode_rows = new
             if selected and selected[0] in new:
                 self.decode_tree.selection_set(selected[0])
-                self.decode_tree.yview_moveto(position)
-            elif following:
-                self.follow_decodes()
+            if following and wanted:
+                self.decode_tree.see(wanted[-1])
+                self.decode_tree.yview_moveto(1.0)
             else:
                 self.decode_tree.yview_moveto(position)
         _, status, progress = s.decoder.snapshot()
@@ -2071,6 +2091,9 @@ class DesktopApp(DesktopLog):
         active_action = getattr(s.station, "automation_action", None)
         for action, (button, label) in getattr(self, "automation_buttons", {}).items():
             active = action == active_action
+            if active and action == "auto_cq":
+                rounds = getattr(s.station, "rounds", None)
+                label = "Stop Auto CQ" + (f" ({len(rounds.queue)})" if rounds and rounds.queue else "")
             button.configure(
                 text=(("⟳ " if recovering else "● ") if active else "") + label,
                 style=(
@@ -2093,12 +2116,14 @@ class DesktopApp(DesktopLog):
         if s.station and s.station.qso_revision != self.saved_revision:
             self.saved_revision = s.station.qso_revision
             if s.station.saved_qso:
+                if s.station.saved_qso.get("source") == "radio" and hasattr(self, "radio_log"):
+                    self.radio_log.next_read = 0
                 self.notify("✓ QSO saved · " + s.station.saved_qso["call"])
                 self.alerts.send(
                     "QSO logged",
                     "Contact with "
                     + s.station.saved_qso["call"]
-                    + " saved to the onboard log",
+                    + (" saved on OpenX6X00" if s.station.saved_qso.get("source") == "radio" else " saved to the onboard log"),
                 )
 
     def tick(self):
@@ -2107,6 +2132,11 @@ class DesktopApp(DesktopLog):
                 return
             s = self.sessions
             s.tick()
+            if self.current() == "settings":
+                settings = load_settings()
+                for field in ("callsign","grid"):
+                    if self.station_vars[field].get() != settings[field]:
+                        self.station_vars[field].set(settings[field])
             if time.monotonic() - self.map_ingest_at >= 1:
                 self.map_ingest_at = time.monotonic()
                 if self.map_reports.worker and s.mode == "ft8" and s.decoder:
@@ -2311,7 +2341,7 @@ class DesktopApp(DesktopLog):
                     )
                     if watts is not None:
                         self.state_label.configure(
-                            text=self.state_label.cget("text") + f"  {watts:.0f} W"
+                            text=self.state_label.cget("text") + f"  Out {watts:.1f} W"
                         )
                 else:
                     self.state_label.configure(text="Receive only", foreground=MUTED)

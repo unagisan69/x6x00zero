@@ -110,6 +110,7 @@ class History:
             len(messages),
             messages[0].key if messages else None,
             messages[-1].key if messages else None,
+            id(messages[-1]) if messages else None,
             worked,
             partner,
         )

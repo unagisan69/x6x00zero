@@ -364,7 +364,8 @@ class Sessions:
             not self.configured or self.band_required
         ):
             raise ValueError("Choose a " + self.digital_mode + " band first")
-        self.station.action(action, message, dial=self.dial or 7074000)
+        if self.station.action(action, message, dial=self.dial or 7074000) is False:
+            raise ValueError(self.station.status)
 
     def stop_tx(self):
         if self.station:
