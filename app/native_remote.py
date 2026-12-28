@@ -365,6 +365,19 @@ class RemoteDigital:
                 self.rounds.observe(f)
             if self.rounds and self.owned and self.rounds.resume is None:
                 a = self.rounds
+                # A panel frame for the old target may still be in flight.
+                # Only the new destination confirms a manual-style handoff.
+                if a.redirect:
+                    if f["tx"] and f.get("next", "").startswith(
+                        f"{a.redirect} {a.own} "
+                    ):
+                        a.redirect = None
+                    elif not f["tx"] or f["sending"]:
+                        self.ft = f
+                        return self.fault("Caller switch unconfirmed. Check radio")
+                    else:
+                        self.ft = f
+                        return
                 limit = complete and a.sent()
                 a.observe(f)
                 if self.started and not f["tx"] and not f["sending"]:
@@ -482,6 +495,7 @@ class RemoteDigital:
                     return False
                 try:
                     self.rounds = Rounds(load_settings(), own, dial, self.ft)
+                    self.rounds.after_id = self.latest_id
                 except ValueError as exc:
                     self.fault(str(exc))
                     return False
@@ -491,7 +505,15 @@ class RemoteDigital:
 
     def queue_action(self, name, value, dial):
         self.offset_sent = False
-        hz = value.hz if self.rounds and value and self.ft.get("hold") else None
+        # Honor Hold for callers. Only fallback CQ hunting moves the marker.
+        hz = (
+            value.hz
+            if self.rounds
+            and value
+            and value.text.startswith("CQ ")
+            and self.ft.get("hold")
+            else None
+        )
         self.pending = name, value, dial, hz, time.monotonic() + 3
 
     def live_rows(self, now):
@@ -525,7 +547,12 @@ class RemoteDigital:
                     name != "cq"
                     and self.owned
                     and (
-                        (name == "reply" and not self.rounds)
+                        (
+                            name == "caller"
+                            and self.rounds
+                            and self.rounds.interruptible(f)
+                        )
+                        or (name == "reply" and not self.rounds)
                         or (f.get("cq") and f.get("next", "").startswith("CQ "))
                     )
                 )
@@ -575,6 +602,13 @@ class RemoteDigital:
             if not row_id:
                 return self.fault("Select a recent received row")
             cmd = f"ft8 reply {row_id}"
+            if name == "caller":
+                a = self.rounds
+                caller = call_fields(msg)[0]
+                a.queue.pop(caller, None)
+                a.begin("exchange", caller)
+                a.redirect = caller
+                a.after_id = self.latest_id
         self.limit = p["pwr"]
         self.owned = True
         self.tone_start = None
@@ -586,6 +620,13 @@ class RemoteDigital:
 
     def close(self):
         self.stop_tx()
+
+    def fresh_answers(self, a, now):
+        return [
+            (m, i, max(now - when, time.time() - m.slot * self.spec.period))
+            for m, i, when in reversed(self.rows)
+            if self.latest_id - i < 48 and i > a.after_id
+        ]
 
     def tick(self, ws, now):
         p, f = self.panel, self.ft
@@ -623,12 +664,7 @@ class RemoteDigital:
                 return self.fault("Unexpected TX during Auto CQ")
             # Process an incoming answer as soon as it decodes. Waiting for
             # the fallback deadline can miss the next eligible transmit slot.
-            fresh = [
-                (m, i, max(now - when, time.time() - m.slot * self.spec.period))
-                for m, i, when in reversed(self.rows)
-                if self.latest_id - i < 48 and i > a.after_id
-            ]
-            msg = a.response(fresh, self.spec.period)
+            msg = a.response(self.fresh_answers(a, now), self.spec.period)
             if msg:
                 call = call_fields(msg)[0]
                 a.queue.pop(call, None)
@@ -662,6 +698,36 @@ class RemoteDigital:
                 return self.fault("TX not confirmed. Stop on radio")
         if self.radio_state.get("tx_fault"):
             return
+        # A direct answer may also arrive while waiting for the firmware
+        # to acknowledge a fallback offset, before that call has been sent.
+        if (
+            a
+            and a.phase == "target"
+            and self.pending
+            and not self.owned
+            and not self.sending
+            and self.pending[0] == "reply"
+        ):
+            msg = a.response(self.fresh_answers(a, now), self.spec.period)
+            if msg:
+                call = call_fields(msg)[0]
+                a.queue.pop(call, None)
+                a.begin("exchange", call)
+                self.queue_action("reply", msg, a.dial)
+        # Incoming calls outrank another CQ or unanswered fallback call.
+        # The firmware can replace the queued message directly while in RX.
+        if (
+            a
+            and self.owned
+            and self.started
+            and not self.pending
+            and not self.sending
+            and a.interruptible(f)
+            and now - self.meter <= 1
+        ):
+            msg = a.response(self.fresh_answers(a, now), self.spec.period)
+            if msg:
+                self.queue_action("caller", msg, a.dial)
         if self.pending:
             return self.transmit(ws, now)
         if not p or not f:

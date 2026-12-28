@@ -1,3 +1,9 @@
+# x6x00zero 0.4.2
+
+Give direct callers priority over CQ repeats and calls to unanswered
+fallback stations. Preserve an exchange once underway. Confirm the new
+destination on the radio or request Stop. Honor Hold for direct replies.
+
 # x6x00zero 0.4.1
 
 Handle direct replies as soon as they arrive after the second CQ. Allow

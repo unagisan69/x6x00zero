@@ -438,6 +438,86 @@ class RemoteTests(unittest.TestCase):
             self.assertEqual(rows[1]["received"], "-18")
             self.assertEqual(rows[1]["own_call"], "K1ABC")
 
+    def fallback(self):
+        self.auto_start()
+        self.send_slot()
+        self.send_slot()
+        self.update(tx=0, cq=0, next="")
+        self.row()
+        self.rx.rounds.resume = time.monotonic()
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 124")
+        self.update(tx=1, next="W1AW K1ABC FN42", hold=1, qso=1)
+        self.ws.reset_mock()
+
+    def test_direct_caller_interrupts_unanswered_target(self):
+        self.fallback()
+        self.directed(434, "K1ABC WB9XYZ EN50")
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 434")
+        self.update(next="WB9XYZ K1ABC -08")
+        self.assertEqual(self.rx.rounds.phase, "exchange")
+        self.assertEqual(self.rx.rounds.partner, "WB9XYZ")
+        self.directed(438, "K1ABC WB9XYZ EN50")
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 434")
+
+    def test_caller_does_not_interrupt_two_way_exchange(self):
+        self.fallback()
+        self.update(next="W1AW K1ABC R-10")
+        self.directed(434, "K1ABC WB9XYZ EN50")
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.assertIn("WB9XYZ", self.rx.rounds.queue)
+
+    def test_caller_after_first_cq(self):
+        self.auto_start()
+        self.send_slot()
+        self.directed(434, "K1ABC WB9XYZ EN50")
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 434")
+
+    def test_no_redirect_mid_transmission_or_after_stop(self):
+        self.fallback()
+        self.update(sending=1)
+        self.directed(434, "K1ABC WB9XYZ EN50")
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.rx.stop_tx()
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 stop")
+
+    def test_unconfirmed_redirection_stops_old_retries(self):
+        self.fallback()
+        self.directed(434, "K1ABC WB9XYZ EN50")
+        self.tick()
+        self.update(next="W1AW K1ABC FN42")
+        self.rx.armed_at -= 4
+        self.tick()
+        self.tick()
+        self.ws.send.assert_called_with("ft8 stop")
+        self.assertFalse(self.rx.auto_active)
+
+    def test_caller_before_target_offset_confirmed(self):
+        self.auto_start()
+        self.send_slot()
+        self.send_slot()
+        self.update(tx=0, cq=0, next="", hold=1)
+        self.row()
+        self.rx.rounds.resume = time.monotonic()
+        self.tick()
+        self.ws.send.assert_called_with("ft8 txfreq 700")
+        self.directed(434, "K1ABC WB9XYZ EN50")
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 434")
+        self.assertEqual(self.rx.rounds.partner, "WB9XYZ")
+
+    def test_old_caller_does_not_interrupt_new_round(self):
+        self.directed(434, "K1ABC WB9XYZ EN50")
+        self.auto_start()
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 cq")
+
     def test_private_pairing(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(
             os.environ, XDG_CONFIG_HOME=d

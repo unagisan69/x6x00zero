@@ -49,7 +49,9 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
 - **Auto CQ** requires Auto enabled on the radio and a readable identity.
   The defaults are two CQs, then up to five different stations in decreasing
   signal strength, two calls each. The app allows a receive period after
-  the last attempt. Only the most recent 48 firmware rows are addressable.
+  the last attempt. A fresh direct caller takes priority over a pending
+  CQ or an unanswered fallback call. Once a two-way exchange is underway,
+  other callers wait in the queue. Only the most recent 48 firmware rows are addressable.
   CQ candidates expire after 90 seconds and up to 16 queued callers after
   120 seconds. After a contact or stalled exchange, callers take priority
   over a new round. Change limits and indefinite operation in digital settings.

@@ -16,6 +16,7 @@ class Rounds:
         self.completed = set()
         self.rr73_counts = {}
         self.after_id = 0
+        self.redirect = None
         self.last_sent = ""
         self.tried = set()
         self.begin("cq", "")
@@ -35,6 +36,22 @@ class Rounds:
             and (call in self.queue or len(self.queue) < 16)
         ):
             self.queue[call] = msg
+
+    def interruptible(self, f):
+        """Only an unanswered, still queued solicitation may yield to a caller."""
+        if self.resume is not None or self.redirect or not f.get("tx"):
+            return False
+        text = f.get("next", "")
+        if not text or text != self.stage:
+            return False
+        if self.phase == "cq":
+            return f.get("cq") and text.startswith("CQ ")
+        return (
+            self.phase == "target"
+            and not f.get("cq")
+            and text.startswith(f"{self.partner} {self.own} ")
+            and re.fullmatch(r"[A-R]{2}\d{2}", text.split()[-1]) is not None
+        )
 
     def observe(self, f):
         call, age = f.get("logged"), f.get("logged_s", -1)
