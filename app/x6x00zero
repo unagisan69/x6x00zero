@@ -1,0 +1,2094 @@
+#!/usr/bin/python3
+"""Cardputer Zero receiver and launcher UI."""
+
+import argparse
+from contextlib import suppress, ExitStack
+import fcntl
+import json
+import os
+import re
+from pathlib import Path
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from shutdown import stop_receiver
+from bandplan import visible_edges
+
+from countries import message_country, activation_cq, short_country
+from models import MIN_HZ, MAX_HZ, DEFAULT_PROFILE, PROFILES, RADIO_CHOICES, presets
+from radio import FT8_RATE, RATE, RadioError, ConnectionLost, listen
+from profiles import ProfileStore, FIELDS, DEFAULTS, STEPS, config_path
+from runtime import playback_env, target as runtime_target, open_keyboard, is_macos
+from version import VERSION
+from settings_ui import RestartApp
+
+CONFIG = config_path()
+SPEAKER = os.environ.get("X6X00ZERO_AUDIO_DEVICE", "pulse")
+EVENT = struct.Struct("@llHHi")
+WIDTH, HEIGHT = 320, 170
+BG, CARD, WHITE, MUTED, GREEN = "#101a21", "#1d2d36", "#f0f6f6", "#9bb2bb", "#70edbb"
+TUNE_STEP = 1000
+SETUP_RECOVERY_SECONDS = 90
+SETUP_MAX_FAILURES = 16
+WIFI_POWER_WARNING = None
+WATERFALL_W, WATERFALL_H = 296, 70
+KEY_CARDPUTER_FN = 389
+KEY_FN, KEY_FN_D, KEY_FN_S = 0x1D0, 0x1E0, 0x1E3
+KEY_VOLUME_DOWN, KEY_VOLUME_UP = 114, 115
+KEYS = {
+    **dict(enumerate("1234567890-=", 2)),
+    **dict(enumerate("qwertyuiop[]", 16)),
+    **dict(enumerate("asdfghjkl;'\x60", 30)),
+    **dict(enumerate("zxcvbnm,./", 44)),
+    57: " ", 43: "\\",
+}
+SHIFTED = dict(zip("1234567890-=;',./[]\x60\\", "!@#$%^&*()_+:\"<>?{}~|"))
+
+
+# Stock tca8418_keypad_m5stack_keymap.map: symbol-layer events are already
+# translated by the Cardputer driver, not ordinary US punctuation keycodes.
+CARDPUTER_SYMBOLS = {
+    26: "!", 27: "@", 39: "#", 40: "$", 41: "%", 43: "^",
+    51: "&", 52: "*", 53: "(", 94: ")",
+    55: "~", 69: "`", 70: "_", 71: "-", 72: "+", 73: "=",
+    74: "[", 75: "]", 76: "{", 77: "}",
+    79: ";", 80: ":", 81: "'", 82: '"', 83: "<", 85: ">",
+    86: "\\", 89: "|", 90: ",", 91: ".", 92: "/", 93: "?",
+}
+
+
+def text_character(key, shift=False):
+    if 0x100000 <= key <= 0x20ffff:
+        return chr(key - 0x100000)
+    if key in CARDPUTER_SYMBOLS:
+        return CARDPUTER_SYMBOLS[key]
+    char = KEYS.get(key)
+    if char is None:
+        return None
+    return SHIFTED.get(char, char.upper()) if shift else char
+
+
+def read_config():
+    return ProfileStore(CONFIG).config()
+
+
+def save(values, volume=None, muted=None):
+    ProfileStore(CONFIG).save_connection(values, volume, muted)
+
+
+def load():
+    data = read_config()
+    return [str(data.get(key, default)) for key, default in zip(FIELDS, DEFAULTS)]
+
+
+def connection(values):
+    host, port, remote, model = values
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{1,253}", host.strip()):
+        raise RadioError("Enter a radio hostname or IPv4 address")
+    for number in (port, remote):
+        if not number.isascii() or not number.isdecimal() or not 1 <= int(number) <= 65535:
+            raise RadioError("Ports must be 1–65535")
+    if model not in RADIO_CHOICES:
+        raise RadioError("Select X6100 or X6200")
+    return host.strip(), int(port), int(remote), model
+
+
+class Receiver:
+    def __init__(self, report=lambda _: None):
+        self.status = "Disconnected"
+        data = read_config()
+        volume = data.get("volume", 60)
+        self.step = data.get("step", TUNE_STEP)
+        self.session_config = data
+        self.volume = volume if type(volume) is int and 0 <= volume <= 100 else 60
+        self.muted = data.get("muted") is True
+        self.packets = self.written = self.dropped = 0
+        self.stop = threading.Event()
+        self.thread = None
+        self.report = report
+        self.frequency = None
+        self.scope = None
+        self.target = None
+        self.target_deadline = 0
+        self.tune_queue = None
+        self.tune_lock = threading.Lock()
+        self.commands = []
+        self.radio_state = {}
+        self.audio_observer = None
+        self.audio_gap_observer = None
+        self.play_audio = True
+        self.tx_enabled = False
+        from voice import Control as VoiceControl
+        self.voice = VoiceControl()
+        self.voice.level = data.get("voice_level", 50)
+        self.voice_enabled = False
+        self.tx_job = None
+        self.tx_current = None
+        self.session_revision = 0
+
+    def update(self, status):
+        if self.status != status:
+            self.status = status
+            self.report(status)
+
+    def start(self, settings):
+        self.session_config = read_config()
+        self.packets = self.written = self.dropped = 0
+        self.frequency = self.scope = None
+        self.target = self.tune_queue = None
+        self.commands.clear()
+        self.radio_state.clear()
+        self.stop.clear()
+        self.update("Finding radio")
+        self.thread = threading.Thread(target=self.run, args=(settings,), daemon=True)
+        self.thread.start()
+
+    def run(self, settings):
+        player = None
+        mac_player = None
+        last_start = 0
+        startup_deadline = None
+        failures = 0
+        ever_ready = False
+        recovery_deadline = None
+        setup_deadline = time.monotonic() + SETUP_RECOVERY_SECONDS
+        last_setup_error = None
+
+        def connection_status(status):
+            if failures and status in ("Finding radio", "Signing in", "Opening RX stream"):
+                status += f" · retry {failures}"
+            self.update(status)
+
+        def start_player():
+            return subprocess.Popen(
+                ["aplay", "-q", "-D", SPEAKER, "-t", "raw", "-f", "S16_LE",
+                 "-c", "1", "-r", str(RATE), "--buffer-time=300000", "--period-time=30000"],
+                stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                env=playback_env(),
+            )
+
+        def pause_playback():
+            # Called on the transport thread before opening the Cardputer mic.
+            # Poll on subsequent ticks so an exiting aplay cannot block CI-V.
+            nonlocal player, startup_deadline, last_start
+            if player is None:
+                return True
+            if not player.stdin.closed:
+                player.terminate()
+                player.stdin.close()
+                startup_deadline = None
+                last_start = 0
+            if player.poll() is None:
+                return False
+            player = None
+            return True
+
+        if self.voice_enabled and runtime_target() == "cardputer":
+            self.voice.pause_playback = pause_playback
+
+        try:
+            def play(pcm):
+                nonlocal player, mac_player, last_start, startup_deadline, failures, ever_ready, recovery_deadline
+                if self.frequency is not None and "mode" in self.radio_state:
+                    failures = 0
+                    ever_ready = True
+                    recovery_deadline = None
+                if self.audio_observer is not None:
+                    self.audio_observer(pcm)
+                if not self.play_audio or (self.voice_enabled and (self.voice.wanted or self.voice.state != "idle")):
+                    self.packets += 1
+                    self.update("Receiving audio")
+                    return
+                if is_macos():
+                    from macos_audio import Playback
+                    if mac_player is None:
+                        mac_player = Playback(RATE, os.environ.get("X6X00ZERO_AUDIO_DEVICE"))
+                    volume = 0 if self.muted else self.volume
+                    if volume != 100:
+                        samples = np.frombuffer(pcm, dtype="<i2").astype(np.int32)
+                        pcm = (samples * volume // 100).astype("<i2").tobytes()
+                    count = mac_player.write(pcm)
+                    self.packets += 1
+                    self.written += count
+                    if not count:
+                        self.dropped += 1
+                    self.update("Receiving audio")
+                    return
+                now = time.monotonic()
+                if startup_deadline is None:
+                    startup_deadline = now + 8
+                if player is not None and player.poll() is not None:
+                    player.stdin.close()
+                    player = None
+                if player is not None and player.stdin.closed:
+                    # The key may be released while the old player is exiting.
+                    if now >= startup_deadline:
+                        raise RadioError("Audio output unavailable")
+                    return
+                if player is None:
+                    if now >= startup_deadline:
+                        raise RadioError("Audio output unavailable")
+                    if now - last_start < 0.25:
+                        return
+                    self.update("Opening audio output")
+                    player = start_player()
+                    os.set_blocking(player.stdin.fileno(), False)
+                    last_start = now
+                fd = player.stdin.fileno()
+                self.packets += 1
+                volume = 0 if self.muted else self.volume
+                if volume != 100:
+                    samples = np.frombuffer(pcm, dtype="<i2").astype(np.int32)
+                    pcm = (samples * volume // 100).astype("<i2").tobytes()
+                try:
+                    self.written += os.write(fd, pcm)
+                    if now - last_start >= 0.1:
+                        startup_deadline = now + 8
+                        self.update("Receiving audio")
+                except BlockingIOError:
+                    self.dropped += 1
+                except BrokenPipeError:
+                    player.stdin.close()
+                    player.wait()
+                    player = None
+
+            while not self.stop.is_set():
+                try:
+                    if (not ever_ready and last_setup_error
+                            and time.monotonic() >= setup_deadline):
+                        raise RadioError("Connection failed: " + last_setup_error)
+                    startup_deadline = None
+                    self.session_revision += 1
+                    listen(*settings, self.stop, connection_status, play,
+                           self.frequency_changed, self.scope_changed, self.take_tune,
+                           self.take_commands, self.radio_state_changed,
+                           on_audio_gap=self.audio_gap,
+                           connect_deadline=None if ever_ready else setup_deadline)
+                    break
+                except (ConnectionLost, OSError) as error:
+                    from radio import connection_diagnostic
+                    connection_diagnostic(error, self.status)
+                    self.stop_tx()
+                    failures += 1
+                    last_setup_error = str(error)
+                    if ever_ready and recovery_deadline is None:
+                        recovery_deadline = time.monotonic() + SETUP_RECOVERY_SECONDS
+                    if ((ever_ready and time.monotonic() >= recovery_deadline) or
+                            (not ever_ready and (time.monotonic() >= setup_deadline
+                             or failures >= SETUP_MAX_FAILURES))):
+                        raise RadioError("Connection failed: " + str(error))
+                    self.scope = None
+                    with self.tune_lock:
+                        self.frequency = self.target = self.tune_queue = None
+                        fault = self.radio_state.get("tx_fault")
+                        self.radio_state = {"tx_fault": fault} if fault else {}
+                        self.commands.clear()
+                        if self.tx_enabled:
+                            self.commands.append(("force_rx", None))
+                            if fault:
+                                self.commands.append(("tx_fault", fault))
+                    if ever_ready:
+                        self.update(f"Reconnecting · attempt {failures}")
+                        delay = min(2.0, .5 * failures)
+                    else:
+                        self.update(f"Retrying radio setup ({failures})")
+                        delay = min(8.0, .5 * 2 ** min(failures-1, 4),
+                                    max(0, setup_deadline-time.monotonic()))
+                    if self.stop.wait(delay):
+                        break
+            self.update("Disconnected")
+        except (RadioError, OSError) as error:
+            from radio import connection_diagnostic
+            if not str(error).startswith("Connection failed: "):
+                connection_diagnostic(error, self.status)
+            self.update(str(error) if isinstance(error, RadioError) else f"Connection error: {error.strerror}")
+        except Exception as error:
+            # A failed worker must not leave the UI frozen at its previous phase.
+            # Unexpected exception messages may contain input data; retain only type.
+            from radio import connection_diagnostic
+            reason = "Connection error (" + type(error).__name__ + ")"
+            connection_diagnostic(reason, self.status)
+            self.stop_tx()
+            self.update(reason)
+        finally:
+            self.voice.pause_playback = lambda: True
+            if mac_player is not None:
+                mac_player.close()
+            if player is not None:
+                player.stdin.close()
+                try:
+                    player.wait(timeout=0.6)
+                except subprocess.TimeoutExpired:
+                    player.kill()
+                    player.wait()
+
+    def audio_gap(self):
+        if self.audio_gap_observer is not None:
+            self.audio_gap_observer()
+
+    def take_tx(self):
+        with self.tune_lock:
+            job, self.tx_job = self.tx_job, None
+            return job
+
+    def queue_tx(self, pcm, start, dial, message=""):
+        from ft8tx import Job
+        if not self.busy() or not self.tx_enabled:
+            raise RadioError("Radio is not ready to transmit")
+        if "ptt" not in self.radio_state or self.radio_state.get("ptt") or self.radio_state.get("ptt_pending") or self.radio_state.get("tuner")==2:
+            raise RadioError("Wait for confirmed receive state")
+        job = Job(pcm, start, dial, message=message)
+        with self.tune_lock:
+            if self.tx_current is not None and not self.tx_current.done.is_set():
+                raise RadioError("A transmission is already queued")
+            self.tx_current = self.tx_job = job
+        return job
+
+    def stop_tx(self):
+        self.voice.cancel()
+        with self.tune_lock:
+            self.commands = [(a, v) for a, v in self.commands if a != "cw_send"]
+            if not any(a == "cw_stop" for a, _ in self.commands):
+                self.commands.append(("cw_stop", None))
+            if self.tx_current is not None:
+                self.tx_current.cancel.set()
+            if self.tx_job is not None:
+                self.tx_job.cancel.set()
+
+    def press_voice(self):
+        if not self.voice_enabled or not self.busy():
+            raise RadioError("Connect Radio before using PTT")
+        if not self.radio_state.get("profile", DEFAULT_PROFILE).get("transmit"):
+            raise RadioError("This radio is receive-only")
+        if self.radio_state.get("mode") not in (0, 1, 2, 5):
+            raise RadioError("Choose LSB, USB, AM or FM for voice PTT")
+        if self.radio_state.get("tx_fault"):
+            raise RadioError("Clear the TX warning before using PTT")
+        return self.voice.press()
+
+    def frequency_changed(self, hz):
+        with self.tune_lock:
+            self.frequency = hz
+            if hz == self.target:
+                self.target = None
+
+    def scope_changed(self, start, end, bins):
+        self.scope = time.monotonic(), start, end, bins
+
+    def radio_state_changed(self, name, value):
+        self.radio_state = {**self.radio_state, name: value}
+
+    def command(self, action, value=None):
+        profile = self.radio_state.get("profile", DEFAULT_PROFILE)
+        if action == "nr" and not profile["nr"]:
+            return
+        if action == "tuner" and not (profile["tuner"] and profile["transmit"]):
+            return
+        if self.busy() and not self.stop.is_set():
+            with self.tune_lock:
+                if action == "ft8_power":
+                    self.radio_state = {**self.radio_state, "power_ready": False, "tx_ready": False}
+                self.commands.append((action, value))
+
+    def take_commands(self):
+        with self.tune_lock:
+            commands, self.commands = self.commands, []
+            return commands
+
+    def change_band(self, hz):
+        self.tune(hz)
+        if self.radio_state.get("mode") in (3, 7):
+            self.command("mode", self.radio_state["mode"])
+            return
+        # HF voice convention uses LSB on 160/80/40 m and USB on other presets.
+        self.command("mode", 0 if hz < 10_000_000 and hz != 5_357_000 else 1)
+
+    def tune(self, hz=None, steps=0):
+        with self.tune_lock:
+            if self.frequency is None or not self.busy() or self.stop.is_set():
+                return
+            if hz is None:
+                base = self.target if time.monotonic() < self.target_deadline else None
+                hz = (base or self.frequency) + steps * self.step
+            ranges = self.radio_state.get("profile", DEFAULT_PROFILE)["bands"]
+            if not any(start <= hz <= end for _, start, end in ranges):
+                return
+            self.tune_queue = self.target = max(MIN_HZ, min(MAX_HZ, hz))
+            self.target_deadline = time.monotonic() + 3.0
+
+    def displayed_frequency(self):
+        with self.tune_lock:
+            if self.target is not None and time.monotonic() < self.target_deadline:
+                return self.target
+            return self.frequency
+
+    def take_tune(self):
+        with self.tune_lock:
+            target, self.tune_queue = self.tune_queue, None
+            return target
+
+    def busy(self):
+        return self.thread is not None and self.thread.is_alive()
+
+
+class Display:
+    def __init__(self, fd):
+        self.fd = fd
+        mode, fixed = bytearray(160), bytearray(80)
+        fcntl.ioctl(fd, 0x4600, mode)
+        fcntl.ioctl(fd, 0x4602, fixed)
+        w, h, _, _, x, y, depth = struct.unpack_from("=7I", mode)
+        colors = tuple(struct.unpack_from("=2I", mode, i) for i in (32, 44, 56))
+        self.stride = struct.unpack_from("=I", fixed, 48)[0]
+        if (w, h, depth, colors) != (WIDTH, HEIGHT, 16, ((11, 5), (5, 6), (0, 5))):
+            raise OSError("Expected the stock 320×170 RGB565 LCD")
+        if self.stride < (x + WIDTH) * 2:
+            raise OSError("Invalid LCD stride")
+        self.offset = y * self.stride + x * 2
+        self.init_graphics()
+
+    def init_graphics(self):
+        self.pointer_regions = []
+        self.text_input = False
+        font = "/usr/share/fonts/truetype/dejavu/DejaVuSans"
+        self.history = Image.new("RGB", (WATERFALL_W, WATERFALL_H), "#080f20")
+        self.sweep = None
+        self.zoom = 1
+        self.edges = None
+        self.levels = None
+        self.palette = []
+        stops = ((5, 10, 29), (20, 40, 119), (14, 118, 168),
+                 (69, 209, 148), (255, 191, 69), (255, 246, 207))
+        for value in range(256):
+            position = (min(value, 160) / 160) ** 0.65 * (len(stops) - 1)
+            index = min(int(position), len(stops) - 2)
+            fraction = position - index
+            self.palette.extend(round(low + (high - low) * fraction)
+                                for low, high in zip(stops[index], stops[index + 1]))
+        self.fonts = {
+            "title": ImageFont.truetype(font + "-Bold.ttf", 22),
+            "body": ImageFont.truetype(font + ".ttf", 14),
+            "small": ImageFont.truetype(font + ".ttf", 12),
+            "cw": ImageFont.truetype(font + "Mono.ttf", 12),
+        }
+
+    def update_waterfall(self, scope, frequency=None):
+        if self.sweep is not None and scope is None:
+            self.history.paste("#080f20", (0, 0, WATERFALL_W, WATERFALL_H))
+            self.sweep = self.edges = self.levels = None
+        if scope is None:
+            return
+        zoom = getattr(self, "zoom", 1)
+        stamp = (scope[0], zoom, frequency if zoom > 1 else None)
+        if stamp == self.sweep:
+            return
+        _, start, end, bins = scope
+        if end <= start or not bins:
+            return
+        self.sweep = stamp
+        if zoom > 1:
+            full_start, full_span = start, end - start
+            span = max(1, full_span // zoom)
+            center = frequency if frequency is not None else (start + end) // 2
+            start = max(start, min(end - span, center - span // 2))
+            end = start + span
+            first = max(0, min(len(bins) - 1, (start - full_start) * len(bins) // full_span))
+            last = min(len(bins), max(first + 1, ((end - full_start) * len(bins) + full_span - 1) // full_span))
+            bins = bins[first:last]
+        span = end - start
+        offset = 0
+        if self.edges:
+            old_start, old_end = self.edges
+            offset = round((old_start - start) * WATERFALL_W / span)
+            if old_end - old_start != span:
+                offset = WATERFALL_W
+        previous = self.history.crop((0, 0, WATERFALL_W, WATERFALL_H - 1))
+        if offset:
+            self.history.paste("#080f20", (0, 0, WATERFALL_W, WATERFALL_H))
+        if abs(offset) < WATERFALL_W:
+            self.history.paste(previous, (offset, 1))
+        self.edges = start, end
+        self.levels = [max(bins[x * len(bins) // WATERFALL_W:
+                                max(x * len(bins) // WATERFALL_W + 1, (x + 1) * len(bins) // WATERFALL_W)])
+                       for x in range(WATERFALL_W)]
+        row = Image.frombytes("P", (WATERFALL_W, 1), bytes(self.levels))
+        row.putpalette(self.palette)
+        self.history.paste(row.convert("RGB"), (0, 0))
+
+    def render(self, values, selected, editing, status, volume, busy, frequency,
+               scope, band, volume_visible, radio_state=None, help_open=False, radio_menu=None, step=1000, cw=None, cw_enabled=False, cw_tone=None, zoom=1):
+        self.pointer_regions = []
+        image = Image.new("RGB", (WIDTH, HEIGHT), BG)
+        draw = ImageDraw.Draw(image)
+
+        def label(x, y, text, style="body", color=WHITE):
+            font = self.fonts[style]
+            while text and draw.textlength(text, font=font) > WIDTH - x - 12:
+                text = text[:-1]
+            draw.text((x, y), text, font=font, fill=color)
+
+        self.zoom = zoom
+        self.update_waterfall(scope, frequency)
+        profile = (radio_state or {}).get("profile", DEFAULT_PROFILE)
+        voice_status = (radio_state or {}).get("radio_voice_status")
+        voice_level = (radio_state or {}).get("radio_voice_level", 50)
+        bands = presets(profile, cw=(radio_state or {}).get("mode") in (3,7))
+        if selected is not None:
+            label(12, 7, "Setup", "title")
+            label(185, 14, (radio_state or {}).get("model", "Network radio"), "small", MUTED)
+            first = max(0, min(selected - 2, len(FIELDS) - 4))
+            for index in range(first, min(first + 4, len(FIELDS))):
+                name = FIELDS[index]
+                y = 37 + 24 * (index - first)
+                active = selected == index
+                value = "•" * len(values[index]) if name == "Password" else values[index]
+                value = value[-19:]
+                if active:
+                    draw.rounded_rectangle((8, y, 312, y + 22), radius=4, fill=CARD)
+                label(13, y + 2, name, "small", GREEN if active else MUTED)
+                label(105, y + 2, (value or "—") + ("▏" if active and editing else ""), "small")
+            label(12, 147, "Enter save  ·  Esc cancel" if editing else
+                  "↑↓ / Tab field   ·   Enter edit   ·   Esc done", "small", MUTED)
+        elif band is not None:
+            label(12, 7, "Select band", "title")
+            page = band // 12 * 12
+            for index in range(page, min(page + 12, len(bands))):
+                name, hz = bands[index]
+                slot = index - page
+                x, y = 12 + slot % 3 * 100, 37 + slot // 3 * 27
+                color = GREEN if index == band else WHITE
+                draw.rounded_rectangle((x, y, x + 94, y + 23), 4, fill=CARD,
+                                       outline=GREEN if index == band else CARD)
+                frequency_label = f"{hz / 1e9:.3g}G" if hz >= 1_000_000_000 else f"{hz / 1e6:g}"
+                label(x + 7, y + 4, f"{name} {frequency_label}", "small", color)
+            label(12, 151, "Z / C select   ·   Enter tune   ·   Esc back", "small", MUTED)
+        else:
+            label(12, 4, f"{frequency / 1e6:.6f}" if frequency else "x6x00zero",
+                  "body" if frequency and frequency >= 100_000_000 else "title")
+            if frequency:
+                mode = {0: "LSB", 1: "USB", 2: "AM", 3: "CW", 4: "RTTY", 5: "FM",
+                        7: "CW-R", 8: "RTTY-R"}.get((radio_state or {}).get("mode"), "MHz")
+                mode = (radio_state or {}).get("modulation", mode).upper()
+                if (radio_state or {}).get("nr"):
+                    mode += " NR"
+                if (radio_state or {}).get("tuner") == 2:
+                    mode = "TUNING"
+                label(160, 12, mode + (f" · {zoom}×" if zoom > 1 else ""), "small", MUTED)
+            badge = "RX" if status == "Receiving audio" else ("LINK" if busy else "OFF")
+            label(279, 12, badge, "small", GREEN if badge == "RX" else MUTED)
+
+            cw_view = getattr(self, "cw_workspace", False)
+            if not cw_view:
+                draw.rectangle((12, 35, 307, 67), fill="#111f2d")
+                for x in (12, 86, 160, 234, 307):
+                    draw.line((x, 35, x, 67), fill="#26374a")
+                for y in (45, 56, 67):
+                    draw.line((12, y, 307, y), fill="#26374a")
+            image.paste(self.history, (12, 35 if cw_view else 68))
+            if self.edges and self.levels:
+                start, end = self.edges
+                if not cw_view:
+                    draw.line([(12 + x, 67 - min(level, 160) * 31 // 160)
+                               for x, level in enumerate(self.levels)], fill=GREEN)
+                for name, edge, kind in visible_edges(start, end):
+                    x = 12 + round((edge - start) * (WATERFALL_W - 1) / (end - start))
+                    color = "#62d6ab" if kind == "start" else "#ef8a86"
+                    draw.line((x, 35, x, 137), fill=color, width=1)
+                    draw.text((max(12, min(265, x + 2)), 36), name + (" L" if kind == "start" else " H"), font=self.fonts["small"], fill=color)
+                if frequency and start <= frequency <= end:
+                    x = 12 + round((frequency - start) * (WATERFALL_W - 1) / (end - start))
+                    draw.line((x, 35, x, 137), fill="#ffcc71")
+                label(12, 138, f"{start / 1e6:.3f}", "small", MUTED)
+                label(253, 138, f"{end / 1e6:.3f}", "small", MUTED)
+            else:
+                wait = "Enable Remote for waterfall" if status == "Receiving audio" else status
+                label(22, 74 if cw is not None else 91, wait, color=MUTED)
+            label(12, 155, "Ent - ■" if busy else "Ent - ▶", "small", MUTED)
+            label(110, 155, "Receive only", "small", MUTED)
+            label(240, 155, "Tab - Help", "small", MUTED)
+            self.pointer_regions = [((12,151,105,169),[(28,1),(28,0)]), ((240,151,319,169),[(15,1),(15,0)])]
+        if getattr(self, "cw_workspace", False) and band is None:
+            draw.rectangle((0, 148, 320, 170), fill=BG)
+            label(12, 153, "CW · F/X history   Tab · Menu", "small", GREEN)
+            if (radio_state or {}).get("cw_active"):
+                label(160, 12, "● CW TX", "small", RED)
+            if (radio_state or {}).get("tx_fault"):
+                draw.rounded_rectangle((10, 51, 310, 116), 7, fill=CARD, outline=RED)
+                for i,line in enumerate(textwrap.wrap((radio_state or {})["tx_fault"], 36)[:3]):
+                    label(18, 60+i*14, line, "small", RED)
+        if cw is not None and band is None:
+            draw.rounded_rectangle((8, 94, 312, 152), 5, fill="#111f2d", outline="#355361")
+            detail = f"~{cw['pitch']} Hz" if cw.get("pitch") else cw.get("status", "Listening for CW")
+            if cw.get("wpm"):
+                detail += f" · ~{cw['wpm']} WPM"
+            elif cw.get("pitch"):
+                detail += " · Learning speed"
+            label(14, 96, "CW  " + detail, "small", GREEN)
+            draw.ellipse((293,99,300,106),fill=GREEN if cw.get("key") else CARD)
+            if cw.get("browsing"):
+                position,total=cw["position"]
+                draw.rectangle((12,95,288,109),fill="#111f2d")
+                label(14,96,f"CW History · {position}/{total}","small",GREEN)
+            lines=cw.get("lines")
+            if lines is None:
+                lines=textwrap.wrap(cw.get("text","")+"▏",39,break_on_hyphens=False)[-3:]
+            for row,text in enumerate(lines):
+                label(14,110+row*13,text,"cw",WHITE)
+            if cw.get("browsing"):
+                position,total=cw["position"]
+                y=112+int((position-1)/max(1,total-3)*29)
+                draw.line((306,112,306,147),fill="#355361",width=2)
+                draw.line((306,y,306,min(147,y+6)),fill=GREEN,width=2)
+        if volume_visible:
+            image = notice_popup(self, image, "Volume", f"{volume}%")
+            draw = ImageDraw.Draw(image)
+        if voice_status and not help_open and radio_menu is None and band is None:
+            draw.rounded_rectangle((10, 131, 310, 150), 4, fill=CARD)
+            label(15, 133, voice_status, "small", "#ff8e92" if (radio_state or {}).get("voice_active") else GREEN)
+        if help_open:
+            draw.rounded_rectangle((6, 4, 314, 165), radius=7, fill=BG, outline=GREEN)
+            label(18, 10, "Keyboard shortcuts", color=GREEN)
+            shortcuts = (
+                (("← / →" if runtime_target()=="desktop" else "Z / C"), "Tune down / up (hold)"),
+                ("B", "Band selection"),
+                ("M", "USB / LSB"),
+                (("Ctrl ←/→" if runtime_target()=="desktop" else "Fn + S / D"), "Volume down / up"),
+                (("Ctrl + M" if runtime_target()=="desktop" else "Fn + A"), "Mute / unmute"),
+                ("W", "CW decoder on / off"),
+                (("↑ / ↓" if runtime_target()=="desktop" else "F / X"), "History / Ctrl: zoom" if runtime_target()=="desktop" else "History / Fn: zoom in/out"),
+                ("S / Esc", "Radio settings / menu"),
+            )
+            for index, (key, action) in enumerate(shortcuts):
+                y = 30 + index * 10
+                label(18, y, key, "small", GREEN)
+                label(101, y, action, "small")
+            label(18, 149, "Tab / Esc - Close help", "small", MUTED)
+        if radio_menu is not None:
+            draw.rounded_rectangle((10, 23, 310, 153), 8, fill=BG, outline=GREEN)
+            label(22, 34, "Radio settings", color=GREEN)
+            for index, text in enumerate(("Band", f"Tuning step: {step} Hz", "Mode: " + {0:"LSB",1:"USB",3:"CW",7:"CW-R"}.get((radio_state or {}).get("mode"),"USB"), "CW decoder: " + ("On" if cw_enabled else "Off"), "CW tone: " + (str(cw_tone) + " Hz" if cw_tone else "Auto"), "Back")):
+                y = 51 + index * 14
+                if radio_menu == index:
+                    draw.rounded_rectangle((18, y-2, 302, y+18), 4, fill=CARD)
+                label(27, y, text, "small", GREEN if radio_menu == index else WHITE)
+        if getattr(self, "cw_workspace", False) and band is None:
+            draw.rectangle((0, 148, 320, 170), fill=BG)
+            label(12, 153, (radio_state or {}).get("cw_status") or "CW · F/X history   Tab · Menu", "small", GREEN)
+            if (radio_state or {}).get("tx_fault"):
+                draw.rounded_rectangle((10, 51, 310, 116), 7, fill=CARD, outline=RED)
+                for i,line in enumerate(textwrap.wrap((radio_state or {})["tx_fault"], 36)[:3]):
+                    label(18, 60+i*14, line, "small", RED)
+        self.present(image)
+
+    def present(self, image):
+        pixels = np.asarray(image, dtype=np.uint16)
+        packed = ((pixels[:, :, 0] >> 3) << 11
+                  | (pixels[:, :, 1] >> 2) << 5
+                  | pixels[:, :, 2] >> 3)
+        frame = packed.astype("<u2").tobytes()
+        if self.stride == WIDTH * 2:
+            if os.pwrite(self.fd, frame, self.offset) != len(frame):
+                raise OSError("Short LCD write")
+        else:
+            for y in range(HEIGHT):
+                row = frame[y * WIDTH * 2:(y + 1) * WIDTH * 2]
+                if os.pwrite(self.fd, row, self.offset + y * self.stride) != len(row):
+                    raise OSError("Short LCD write")
+
+
+def ui(lcd, keyboard, cw_workspace=False):
+    from settings_ui import SettingsScreens
+    from cw import Decoder as CWDecoder, Scrollback
+    from voice import physical_key_held
+    display = Display(lcd)
+    values = load()
+    if not values[0]:
+        SettingsScreens(display, keyboard, keys_ready, text_character, ProfileStore(CONFIG)).radios()
+        values = load()
+        if not values[0]:
+            return
+    rx = Receiver()
+    rx.voice_enabled = True
+    cw_decoder = CWDecoder(rate=RATE)
+    rx.audio_observer = cw_decoder.feed
+    rx.audio_gap_observer = cw_decoder.discontinuity
+    cw_history = Scrollback()
+    cw_enabled = cw_workspace
+    cw_tone = None
+    zoom = 4 if cw_workspace else 1
+    cw_wpm, cw_power = 20, 10
+    cw_entered = False
+    ptt_held = False
+    last_mode = None
+    shift = set()
+    fn = False
+    held_tune = None
+    held_scroll = None
+    next_scroll = 0
+    next_repeat = 0
+    save_at = None
+    band = None
+    radio_menu = None
+    help_open = False
+    volume_until = 0
+    redraw = None
+    next_paint = 0
+    initial = time.monotonic() + 2
+    try:
+        while True:
+            now = time.monotonic()
+            if ptt_held:
+                if physical_key_held(keyboard, 25):
+                    rx.voice.heartbeat(now)
+                else:
+                    ptt_held = False
+                    rx.voice.release()
+            if save_at is not None and now >= save_at:
+                save(values, rx.volume, rx.muted)
+                save_at = None
+            if band is not None or radio_menu is not None or help_open or not rx.busy():
+                held_tune = None
+            if band is not None or radio_menu is not None or help_open or not cw_enabled:
+                held_scroll = None
+            if held_scroll is not None and now >= next_scroll:
+                cw_history.scroll(-1 if held_scroll in (33,103) else 1)
+                next_scroll = now + .09
+            if held_tune is not None and now >= next_repeat:
+                rx.tune(steps=-1 if held_tune in (44, 105) else 1)
+                next_repeat = now + 0.09
+            mode = rx.radio_state.get("mode")
+            if cw_workspace and rx.busy() and rx.frequency and not rx.radio_state.get("ptt") and not rx.radio_state.get("ptt_pending") and not cw_entered:
+                from bandplan import cw_segment
+                segment = cw_segment(rx.frequency)
+                if segment and not segment[1] <= rx.frequency < segment[2]:
+                    target = dict(presets(rx.radio_state.get("profile", DEFAULT_PROFILE), cw=True)).get(segment[0])
+                    if target:
+                        rx.tune(target)
+                rx.command("mode", 3)
+                rx.play_audio, rx.muted = True, False
+                cw_entered = True
+            if mode != last_mode:
+                if mode in (3, 7):
+                    cw_enabled = True
+                    rx.play_audio, rx.muted = True, False
+                last_mode = mode
+            cw_active = rx.busy() and cw_enabled and not rx.radio_state.get("ptt") and not rx.radio_state.get("cw_active") and rx.radio_state.get("tuner") != 2
+            cw_decoder.configure(cw_active, (rx.session_revision, rx.frequency, mode), tone=cw_tone)
+            cw_state = cw_decoder.snapshot() if cw_enabled else None
+            if cw_state is not None:
+                revision=cw_state.get("revision",(rx.session_revision,rx.frequency,mode,cw_enabled,cw_tone))
+                cw_history.update(cw_state.get("text",""),revision,cw_state.get("offset",0))
+                cw_state.update(cw_history.view())
+            if cw_state is not None and not cw_active:
+                cw_state["status"] = "Connect to decode" if not rx.busy() else "Paused during TX/tuning"
+            bands = presets(rx.radio_state.get("profile", DEFAULT_PROFILE), cw=cw_workspace or mode in (3, 7))
+            busy = rx.busy()
+            if not busy:
+                band = None
+            scope = rx.scope if busy and rx.scope and now - rx.scope[0] < 2 else None
+            if cw_workspace and scope:
+                from bandplan import cw_segment
+                segment = cw_segment(rx.frequency)
+                if segment:
+                    stamp, lo, hi, bins = scope
+                    left, right = max(lo, segment[1]), min(hi, segment[2])
+                    if right > left:
+                        a = max(0, int((left-lo)*len(bins)/(hi-lo)))
+                        b = min(len(bins), max(a+1, int((right-lo)*len(bins)/(hi-lo))))
+                        scope = stamp, left, right, bins[a:b]
+                    else:
+                        scope = None
+            display.cw_workspace = cw_workspace
+            state = (tuple(values), None, False, rx.status, 0 if rx.muted else rx.volume, busy,
+                     rx.displayed_frequency() if busy else None, scope, band, now < volume_until,
+                     {**rx.radio_state, "radio_voice_status": rx.voice.status if rx.voice.status != "Hold P to talk" else None,
+                      "radio_voice_level": rx.voice.level, "cw_active": rx.radio_state.get("cw_active"), "tx_fault": rx.radio_state.get("tx_fault"), "cw_status": rx.radio_state.get("cw_status")}, help_open, radio_menu, rx.step, cw_state, cw_enabled, cw_tone, zoom)
+            if now >= next_paint and (state != redraw or now < initial):
+                display.render(*state)
+                redraw = state
+                next_paint = now + 1 / 30
+            for key, pressed in keys_ready(keyboard, 0.01):
+                if key in (KEY_FN, KEY_CARDPUTER_FN):
+                    fn = bool(pressed)
+                    continue
+                if key in (42, 54):
+                    (shift.add if pressed else shift.discard)(key)
+                    continue
+                if not pressed:
+                    if key == 25:
+                        ptt_held = False
+                        rx.voice.release()
+                    if key == held_scroll:
+                        held_scroll = None
+                    if held_tune is not None and key in (44, 46, 105, 106):
+                        held_tune = None
+                    continue
+                if pressed == 2:
+                    continue
+                if key == 25 and not cw_workspace and not fn and radio_menu is None and band is None and not help_open:
+                    try:
+                        ptt_held = rx.press_voice()
+                    except RadioError as error:
+                        rx.voice.status = str(error)
+                    continue
+                if ptt_held:
+                    ptt_held = False
+                    rx.voice.cancel()
+                if key in (KEY_FN_S, KEY_FN_D, KEY_VOLUME_DOWN, KEY_VOLUME_UP) or (fn and key in (31, 32)):
+                    increase = key in (32, KEY_FN_D, KEY_VOLUME_UP)
+                    rx.volume = min(100, max(0, rx.volume + (5 if increase else -5)))
+                    rx.muted = False
+                    volume_until = time.monotonic() + 1.4
+                    save_at = time.monotonic() + 0.3
+                    continue
+                if key == 113 or (fn and key == 30):
+                    rx.muted = not rx.muted
+                    volume_until = time.monotonic() + 1.4
+                    save_at = time.monotonic() + 0.3
+                    continue
+                if cw_workspace and key == 15 and band is None:
+                    picker = SettingsScreens(display, keyboard, keys_ready, text_character, ProfileStore(CONFIG))
+                    selected = picker.select("CW workspace", ["Band", "Return to Radio"])
+                    if selected == 0:
+                        band = 0
+                    elif selected == 1:
+                        cw_workspace, cw_enabled = False, False
+                    redraw = None
+                    continue
+                if radio_menu is not None:
+                    if key in (1, 15, 31):
+                        radio_menu = None
+                    elif key in (33, 44, 103, 105, 45, 46, 108, 106):
+                        radio_menu = (radio_menu + (-1 if key in (33,44,103,105) else 1)) % 6
+                    elif key == 28:
+                        if radio_menu == 0:
+                            if busy and rx.frequency:
+                                band = min(range(len(bands)), key=lambda i: abs(bands[i][1] - rx.frequency))
+                                radio_menu = None
+                            else:
+                                rx.update("Connect to choose a band")
+                        elif radio_menu == 1:
+                            rx.step = STEPS[(STEPS.index(rx.step) + 1) % len(STEPS)]
+                            store = ProfileStore(CONFIG)
+                            store.update(store.active()["id"], step=rx.step)
+                        elif radio_menu == 2:
+                            modes = (0, 1, 3, 7)
+                            mode = rx.radio_state.get("mode", 1)
+                            wanted = modes[(modes.index(mode) + 1) % len(modes)] if mode in modes else 1
+                            rx.command("mode", wanted)
+                            if wanted in (3, 7):
+                                cw_workspace, cw_enabled, cw_entered = True, True, False
+                                zoom = 4
+                        elif radio_menu == 3:
+                            cw_enabled = not cw_enabled
+                            if cw_enabled:
+                                cw_workspace, cw_entered, zoom = True, False, 4
+                            if cw_enabled:
+                                rx.play_audio, rx.muted = True, False
+                        elif radio_menu == 4:
+                            tones = [None] + list(range(200, 2801, 100))
+                            picker = SettingsScreens(display, keyboard, keys_ready, text_character, ProfileStore(CONFIG))
+                            selection = picker.select("CW audio tone", ["Auto"] + [f"{hz} Hz" for hz in tones[1:]], "Choose the CW signal to decode", tones.index(cw_tone))
+                            if selection is not None:
+                                cw_tone = tones[selection]
+                        else:
+                            radio_menu = None
+                    continue
+                if key == 31 and not fn:
+                    radio_menu = 0
+                    help_open = False
+                    band = held_tune = None
+                    continue
+                if help_open:
+                    if key in (1, 15):
+                        help_open = False
+                    continue
+                if band is not None:
+                    if key in (1, 48):
+                        band = None
+                    elif key in (44, 46, 105, 106, 103, 108, 15):
+                        step = {44: -1, 105: -1, 103: -3, 108: 3}.get(key, 1)
+                        band = (band + step) % len(bands)
+                    elif key == 28:
+                        rx.change_band(bands[band][1])
+                        band = None
+                elif key in (103,108) or (fn and key in (33,45)):
+                    zoom = min(8, zoom * 2) if key in (33,103) else max(1, zoom // 2)
+                    held_scroll = None
+                elif cw_enabled and key in (33,45):
+                    cw_history.scroll(-1 if key in (33,103) else 1)
+                    held_scroll = key
+                    next_scroll = time.monotonic() + .35
+                elif key == 15:
+                    help_open = True
+                    held_tune = None
+                elif key == 1:
+                    return
+                elif key in (44, 46, 105, 106):
+                    rx.tune(steps=-1 if key in (44, 105) else 1)
+                    held_tune = key
+                    next_repeat = time.monotonic() + 0.35
+                elif key == 17:
+                    if not cw_workspace:
+                        cw_workspace, cw_entered = True, False
+                        zoom = 4
+                    cw_enabled = not cw_enabled
+                    if cw_enabled:
+                        rx.play_audio, rx.muted = True, False
+                elif key == 50:
+                    rx.command("mode", 1 if rx.radio_state.get("mode") == 0 else 0)
+                elif key == 49:
+                    rx.command("nr")
+                elif key == 20:
+                    rx.command("tuner")
+                elif key == 48 and rx.frequency and busy:
+                    band = min(range(len(bands)), key=lambda i: abs(bands[i][1] - rx.frequency))
+                elif key == 28:
+                    if rx.radio_state.get("tx_fault"):
+                        rx.command("clear_fault")
+                    elif busy:
+                        rx.stop.set()
+                    else:
+                        try:
+                            rx.start(connection(values))
+                        except RadioError as error:
+                            rx.update(str(error))
+    finally:
+        with ExitStack() as cleanup:
+            cleanup.callback(cw_decoder.close)
+            cleanup.callback(stop_receiver, rx)
+            if save_at is not None:
+                save(values, rx.volume, rx.muted)
+
+def menu_frame(display, title, subtitle):
+    display.pointer_regions = []
+    image = Image.new("RGB", (WIDTH, HEIGHT), BG)
+    draw = ImageDraw.Draw(image)
+    draw.text((12, 6), title, font=display.fonts["title"], fill=WHITE)
+    draw.text((12, 34), subtitle, font=display.fonts["small"], fill=MUTED)
+    return image, draw
+
+
+def keys_ready(keyboard, timeout=.05):
+    if not select.select([keyboard], [], [], timeout)[0]:
+        return []
+    data = os.read(keyboard, EVENT.size)
+    if not data:
+        raise OSError("Cardputer keyboard disconnected")
+    return [(key, value) for _, _, kind, key, value in EVENT.iter_unpack(data) if kind == 1]
+
+
+def home_icon(draw, center, kind, color):
+    x,y = center
+    if kind == 0:
+        draw.line((x,y+13,x,y-9), fill=color,width=2)
+        draw.line((x,y-8,x-8,y+13,x+8,y+13,x,y-8), fill=color,width=2)
+        draw.ellipse((x-2,y-13,x+2,y-9),fill=color)
+        for span in (9,16):
+            draw.arc((x-span,y-11-span,x+span,y-11+span),125,235,fill=color,width=2)
+            draw.arc((x-span,y-11-span,x+span,y-11+span),-55,55,fill=color,width=2)
+    elif kind == 1:
+        for offset,height in ((-17,4),(-11,10),(-5,18),(1,8),(7,14),(13,5)):
+            draw.rounded_rectangle((x+offset,y-height//2,x+offset+3,y+height//2),1,fill=color)
+        draw.line((x-18,y+15,x+18,y+15),fill=color,width=1)
+    elif kind == 2:
+        draw.rounded_rectangle((x-18,y-15,x+18,y+16),3,outline=color,width=2)
+        draw.line((x-10,y-15,x-10,y+16),fill=color,width=2)
+        for line in (-7,0,7):
+            draw.line((x-4,y+line,x+11,y+line),fill=color,width=2)
+    else:
+        import math
+        for index in range(8):
+            angle=index*math.pi/4
+            draw.line((x+int(12*math.cos(angle)),y+int(12*math.sin(angle)),x+int(17*math.cos(angle)),y+int(17*math.sin(angle))),fill=color,width=4)
+        draw.ellipse((x-12,y-12,x+12,y+12),outline=color,width=3)
+        draw.ellipse((x-4,y-4,x+4,y+4),outline=color,width=2)
+
+
+def home_frame(display, choice=0, profile_name="", checking=False):
+    display.pointer_regions = []
+    image = Image.new("RGB", (WIDTH, HEIGHT), BG)
+    draw = ImageDraw.Draw(image)
+    draw.text((12, 7), "x6x00zero", font=display.fonts["title"], fill=WHITE)
+    draw.rounded_rectangle((244, 11, 308, 30), 6, fill=CARD)
+    draw.text((250, 13), "v"+VERSION, font=display.fonts["small"], fill=GREEN)
+    name = profile_name or "Choose your radio in Settings"
+    while draw.textlength(name,font=display.fonts["small"]) > 294:
+        name=name[:-1]
+    draw.text((12, 38), name, font=display.fonts["small"], fill=MUTED)
+    home_font = display.fonts.setdefault("home_small", display.fonts["small"].font_variant(size=10))
+    for i,title in enumerate(("Radio", "FT8", "FT4", "Log", "Settings", "CW", "Map")):
+        left, top = 5 + i % 4 * 78, 58 + i // 4 * 43
+        selected = i == choice
+        display.pointer_regions.append(((left, top, left+74, top+38), [(0x7000+i,1),(0x7000+i,0),(28,1),(28,0)]))
+        draw.rounded_rectangle((left,top,left+74,top+38),7,fill="#173c49" if selected else CARD,outline=GREEN if selected else "#2b3e4b",width=2 if selected else 1)
+        color = GREEN if selected else MUTED
+        if i == 6:
+            draw.ellipse((left+6,top+11,left+22,top+27),outline=color,width=1)
+            draw.ellipse((left+10,top+11,left+18,top+27),outline=color,width=1)
+            draw.line((left+6,top+19,left+22,top+19),fill=color)
+        else:
+            # Keep compact launcher icons clear of the labels.
+            icon = Image.new("RGB", (42,42), "#173c49" if selected else CARD)
+            home_icon(ImageDraw.Draw(icon),(21,21),(1 if i in (1,2,5) else i),color)
+            image.paste(icon.resize((23,23),Image.Resampling.LANCZOS),(left+2,top+7))
+        draw.text((left+26,top+12),title,font=home_font,fill=WHITE if selected else MUTED)
+    draw.text((12,151),"Checking updates…" if checking else "Z / C choose   Ent open   Esc exit",font=display.fonts["small"],fill=MUTED)
+    return image
+
+
+def home(lcd, keyboard):
+    from settings_ui import SettingsScreens
+    from update_session import UpdateSession
+    display = Display(lcd)
+    store = ProfileStore(CONFIG)
+    settings = SettingsScreens(display,keyboard,keys_ready,text_character,store)
+    if WIFI_POWER_WARNING:
+        settings.message("Wi-Fi power saving", WIFI_POWER_WARNING)
+    update = UpdateSession()
+    if store.read().get("check_updates",True):
+        update.check(startup=True)
+    startup_prompted=False
+    choice = 0
+    try:
+        while True:
+            if update.state=="available" and not startup_prompted:
+                startup_prompted=True
+                review=settings.select("Update available",["Later","View update"],"x6x00zero "+update.updater.release[0]+" is ready")
+                if review==1:settings.update(update)
+            active = store.active()
+            display.present(home_frame(display,choice,active["name"] if active["connection"]["Host"] else "",update.state=="checking"))
+            for key, pressed in keys_ready(keyboard):
+                if pressed != 1:
+                    continue
+                if 0x7000 <= key <= 0x7006:
+                    choice=key-0x7000
+                    continue
+                if key == 1:
+                    return
+                if key in (44,105,103):
+                    choice = (choice-1)%7
+                elif key in (46,106,108,15):
+                    choice = (choice+1)%7
+                elif key==31:
+                    settings.general(update)
+                    startup_prompted=True
+                elif key == 28:
+                    if choice==6:
+                        map_ui(lcd, keyboard)
+                    elif choice==4:
+                        settings.general(update)
+                        startup_prompted=True
+                    elif choice==3:
+                        from log_ui import LogScreens
+                        LogScreens(display, keyboard, keys_ready, text_character, store).browser()
+                    else:
+                        if choice in (0, 5):
+                            ui(lcd, keyboard, cw_workspace=choice == 5)
+                        elif choice == 2:
+                            ft8_ui(lcd, keyboard, mode="FT4")
+                        else:
+                            ft8_ui(lcd, keyboard)
+    finally:
+        update.cancel()
+
+def map_ui(lcd, keyboard):
+    from propagation import Reports, MapState
+    from map_view import compact_frame, compact_key
+    from ft8log import load_settings, Logbook
+
+    display, reports, book = Display(lcd), Reports(), Logbook()
+    settings = load_settings()
+    state = MapState(reports, settings["callsign"], settings["grid"])
+    reports.configure(state.call, state.grid)
+    info, last = False, 0
+    rows = []
+    try:
+        while True:
+            if time.monotonic()-last >= .5:
+                rows = state.rows(book)
+                display.present(compact_frame(display,state,rows,reports.status,info=info))
+                last = time.monotonic()
+            for key, pressed in keys_ready(keyboard):
+                if not pressed:
+                    continue
+                if info and key in (1,15,28,23):
+                    info=False
+                elif key in (1,15):
+                    return
+                elif key==23:
+                    info=not info
+                else:
+                    compact_key(state,key,rows)
+                last=0
+    finally:
+        reports.close()
+        book.close()
+
+def ft8_frame(
+    display,
+    history,
+    callsign,
+    ready,
+    status,
+    progress,
+    transmitting=False,
+    armed=False,
+    meters=None,
+    power_set=10,
+    fault=None,
+    auto_active=False,
+    auto_label="AUTO",
+    recovering=False,
+    dial_hz=None,
+    mode="FT8",
+):
+    image = Image.new("RGB", (WIDTH, HEIGHT), BG)
+    draw = ImageDraw.Draw(image)
+    display.pointer_regions = [((228,151,311,169),[(15,1),(15,0)])]
+    meters = meters or {}
+    rows = history.visible(11)
+    body_key = (callsign, history.start, history.selected,
+                tuple((m.key, m.snr) for m in rows),
+                (ready, status) if not rows else None)
+    cached = getattr(display, "_ft8_decode_body", None)
+    if isinstance(cached, tuple) and cached[0] == body_key:
+        image = cached[1].copy()
+        draw = ImageDraw.Draw(image)
+    else:
+        for row, message in enumerate(rows):
+            y = row * 13 + 1
+            own = not message.local_tx and message.involves(callsign)
+            alternate = (history.start + row) % 2
+            background = (
+                "#e6cc73"
+                if own
+                else ("#152a38" if message.local_tx else ("#174d36" if activation_cq(message) else (CARD if alternate else BG)))
+            )
+            draw.rectangle((0, y, 319, y + 12), fill=background)
+            text = ("TX " if message.local_tx else "") + message.text
+            muted = "#40556a" if own else ("#81998d" if activation_cq(message) else "#748a91")
+            message_color = "#132b43" if own else ("#8ba6b5" if message.local_tx else (GREEN if alternate else WHITE))
+            # The Maidenhead locator belongs to the decode, not the country label.
+            fields = text.rsplit(" ", 1)
+            grid = fields[-1] if len(fields) == 2 and fields[-1] not in ("RR73", "RRR", "R73", "73") and re.fullmatch(r"[A-R]{2}[0-9]{2}(?:[A-X]{2})?", fields[-1]) else ""
+            body = fields[0] if grid else text
+            font = display.fonts["small"]
+            signal_font = display.fonts.setdefault("signal", font.font_variant(size=10))
+            draw.text((9, y - 1), body, font=font, fill=message_color)
+            end = 9 + draw.textlength(body, font=font)
+            if grid:
+                draw.text((end, y - 1), " " + grid, font=font, fill=muted)
+                end += draw.textlength(" " + grid, font=font)
+            if not message.local_tx:
+                snr = f" {message.snr:+03d}"
+                draw.text((end, y + 1), snr, font=signal_font, fill=muted)
+                end += draw.textlength(snr, font=signal_font)
+            region = short_country(message_country(message))
+            available = 311 - end - 8
+            label = region
+            while label and draw.textlength(label, font=font) > available:
+                label = label[:-1]
+            if label != region and len(label) > 1:
+                label = label[:-1] + "…"
+            if label:
+                draw.text((311, y - 1), label, anchor="ra", font=font, fill=muted)
+            if message.key == history.selected:
+                draw.rectangle((0, y, 319, y + 12), outline=GREEN)
+                draw.text((0, y - 1), "›", font=display.fonts["small"], fill=GREEN)
+        if not rows:
+            draw.text(
+                (12, 51),
+                "Waiting for CQ calls" if ready else status[:40],
+                font=display.fonts["body"],
+                fill=GREEN,
+            )
+            draw.text(
+                (12, 78),
+                "CQ calls and your contacts appear here",
+                font=display.fonts["small"],
+                fill=MUTED,
+            )
+        display._ft8_decode_body = (body_key, image.copy())
+    draw.rectangle((12, 146, 307, 148), fill=CARD)
+    draw.rectangle(
+        (12, 146, 12 + int(progress * 295), 148),
+        fill="#f06464" if transmitting else GREEN,
+    )
+    pending = recovering or bool(meters.get("telemetry_wait"))
+    mode_label = {"AUTO": "Auto CQ", "POTA": "POTA Hunt", "CQ POTA": "CQ POTA"}.get(auto_label, auto_label)
+    draw.rounded_rectangle((228, 151, 311, 169), 5, fill=("#715522" if pending else "#285c43") if auto_active else CARD)
+    draw.text((235, 152), mode_label if auto_active else ("Retrying…" if recovering else "Tab - Menu"), font=display.fonts["small"], fill=WHITE)
+    if armed or transmitting:
+        draw.ellipse((10, 157, 16, 163), fill="#f06464")
+        draw.rounded_rectangle((23, 151, 49, 169), 5,
+                               fill="#8a2424" if transmitting else CARD)
+        draw.text((27, 152), "TX", font=display.fonts["small"],
+                  fill=WHITE if transmitting else MUTED)
+    now = time.monotonic()
+
+    def fresh(name):
+        value = meters.get(name)
+        stamp = meters.get(name + "_at")
+        return (
+            value
+            if value is not None and stamp is not None and now - stamp <= 1.2
+            else None
+        )
+
+    swr = fresh("swr")
+    watts = fresh("watts")
+    if watts is not None:
+        watts = (
+            meters.get("watts_display")
+            if meters.get("watts_display") is not None
+            else watts
+        )
+    if armed or transmitting:
+        draw.text((56, 152), f"SWR {swr:.1f}" if transmitting and swr is not None else "SWR —",
+                  font=display.fonts["small"], fill=WHITE if transmitting else MUTED)
+    from digital import protocol
+    BANDS = protocol(mode).bands
+    band_name = next((name for name, hz in BANDS if hz == dial_hz), "")
+    power = (f"{watts:.0f}W" if watts is not None else "—W") if transmitting else "RX"
+    label = " ".join(filter(None, (("FT4" if mode == "FT4" else ""), band_name, power)))
+    draw.text((122 if armed or transmitting else 12, 152), label,
+              font=display.fonts["small"], fill=WHITE if transmitting else MUTED)
+    if fault and not recovering:
+        image = notice_popup(display, image, "TX stopped", str(fault), warning=True,
+                             hint="Enter - Clear warning")
+    return image
+
+
+def notice_popup(display, image, title, message, warning=False, hint=None):
+    """Centered, wrapped cards keep long warnings readable on the small LCD."""
+    shade = Image.new("RGBA", image.size, (0, 0, 0, 95))
+    image = Image.alpha_composite(image.convert("RGBA"), shade).convert("RGB")
+    draw = ImageDraw.Draw(image)
+    font = display.fonts["small"]
+    lines, line = [], ""
+    for word in str(message).split():
+        candidate = (line + " " + word).strip()
+        if line and draw.textlength(candidate, font=font) > 258:
+            lines.append(line)
+            line = word
+        else:
+            line = candidate
+    if line:
+        lines.append(line)
+    lines = lines[:4]
+    height = 43 + 15 * len(lines) + (19 if hint else 0)
+    top = max(10, (HEIGHT-height)//2)
+    edge = "#ff9292" if warning else GREEN
+    fill = "#3d2028" if warning else "#17372f"
+    draw.rounded_rectangle((17,top+4,307,top+height+4),12,fill="#071016")
+    draw.rounded_rectangle((14,top,304,top+height),12,fill=fill,outline=edge,width=2)
+    draw.rounded_rectangle((26,top+13,30,top+29),2,fill=edge)
+    draw.text((40,top+10),title,font=display.fonts["body"],fill=edge)
+    for i,text in enumerate(lines):
+        draw.text((28,top+34+i*15),text,font=font,fill=WHITE)
+    if hint:
+        draw.text((28,top+height-20),hint,font=font,fill=edge)
+    return image
+
+
+def qso_popup(display, image, qso):
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle(
+        (20, 46, 300, 123), 10, fill="#123f30", outline=GREEN, width=2
+    )
+    draw.text((35, 54), "✓ QSO saved", font=display.fonts["body"], fill="#b6f7ce")
+    draw.text((35, 74), qso["call"], font=display.fonts["title"], fill=WHITE)
+    draw.text(
+        (35, 103),
+        f"{qso.get('band','')} · Saved to your log",
+        font=display.fonts["small"],
+        fill="#b6f7ce",
+    )
+    return image
+
+
+def ft8_ui(lcd, keyboard, mode="FT8"):
+    from digital import protocol
+    spec = protocol(mode)
+    from ft8 import Decoder, History
+    BANDS = spec.bands
+    from ft8log import (
+        Logbook,
+        load_settings,
+        save_settings,
+        validate_station,
+        test_service,
+    )
+    from ft8station import Station
+    from ft8qso import contact_draft, finalize_contact
+
+    display = Display(lcd)
+    values = load()
+    if not values[0]:
+        from settings_ui import SettingsScreens
+        SettingsScreens(display, keyboard, keys_ready, text_character, ProfileStore(CONFIG)).radios()
+        values = load()
+        if not values[0]:
+            return
+    rx = Receiver()
+    decoder = Decoder(rate=RATE, **({"mode": "FT4"} if mode == "FT4" else {}))
+    logbook = Logbook()
+    rx.audio_observer = decoder.feed
+    rx.play_audio = False
+    rx.tx_enabled = True
+    station = Station(rx, decoder, logbook)
+    settings = {**load_settings(), "digital_mode": spec.name}
+    history = History()
+    dial = None
+    band = None
+    band_required = False
+    first_entry = True
+    session_revision = getattr(rx, "session_revision", 0)
+    configured = ready = False
+    pending_autotune = False
+    previous = None
+    radio_adjusted = False
+    panel = None
+    choice = 0
+    editing = False
+    original = ""
+    shift = set()
+    fn = False
+    toast = ""
+    toast_until = 0
+    last_frame = 0
+    last_station_status = "Receive only"
+    qso_revision = 0
+    qso_until = 0
+    saved_qso = None
+    manual_form = None
+    manual_meta = None
+    map_reports = map_state = None
+    map_info = False
+    map_rows = []
+    held = None
+    next_repeat = 0
+    menu_items = ["Bands", "Settings", "Logging", "Record QSO", "Map", "Help", "Back"]
+    log_items = [
+        "Wavelog",
+        "QRZ",
+        "Test connections",
+        "Sync pending",
+        "Local log",
+        "Sync Log",
+        "Back",
+    ]
+    fields = {
+        "station": [
+            ("Call sign", "callsign"),
+            ("Grid / region", "grid"),
+            ("QSO beep", "qso_beep"),
+            ("Hide worked band/mode", "hide_worked"),
+            ("Sync Log", "sync_log"),
+            ("Show all decodes", "show_all_decodes"),
+        ],
+        "wavelog": [
+            ("API URL", "wavelog_url"),
+            ("API key", "wavelog_key"),
+            ("Station ID", "wavelog_station"),
+            ("Enabled", "wavelog_enabled"),
+        ],
+        "qrz": [("API key", "qrz_key"), ("Enabled", "qrz_enabled")],
+        "manual": [
+            ("Call", "call"),
+            ("Grid", "grid"),
+            ("Sent dB", "sent"),
+            ("Received dB", "received"),
+            ("Save QSO", "save"),
+        ],
+    }
+
+    def notify(message):
+        nonlocal toast, toast_until
+        toast = str(message)
+        toast_until = time.monotonic() + 3
+
+    def stop_tx():
+        station.action("stop")
+
+    def restore_radio():
+        if (
+            previous
+            and radio_adjusted
+            and rx.busy()
+            and not rx.stop.is_set()
+            and not rx.radio_state.get("ptt", False)
+            and not rx.radio_state.get("ptt_pending", False)
+        ):
+            rx.tune(previous[0])
+            rx.command("restore_mode", previous[1])
+            if previous[2] is not None and previous[2] != rx.radio_state.get("nr"):
+                rx.command("nr")
+            time.sleep(0.25)
+
+    def show_panel(name):
+        nonlocal panel, choice, editing, held
+        panel = name
+        choice = 0
+        editing = False
+        held = None
+
+    def show_map():
+        nonlocal map_reports, map_state, panel, map_info, held, last_frame
+        from propagation import Reports, MapState
+        if map_reports is None:
+            map_reports=Reports()
+            map_state=MapState(map_reports,settings["callsign"],settings["grid"],mode=mode)
+        map_state.call, map_state.grid = settings["callsign"],settings["grid"]
+        map_reports.configure(map_state.call,map_state.grid)
+        panel="map"
+        map_info=False
+        held=None
+        last_frame=0
+
+    def test_logging():
+        results = []
+        current = dict(settings)
+        for service in ("wavelog", "qrz"):
+            if not current[service + "_enabled"]:
+                continue
+            try:
+                result = test_service(service, current)
+                if service == "wavelog":
+                    settings["wavelog_station"] = result.split()[-1]
+                    save_settings(settings)
+                results.append(service.title() + " OK")
+            except Exception as error:
+                results.append(service.title() + ": " + type(error).__name__)
+        logbook.status = " · ".join(results) or "Enable a logging service first"
+
+    try:
+        rx.start(connection(values))
+        while True:
+            now = time.monotonic()
+            if getattr(station, "qso_revision", 0) != qso_revision:
+                qso_revision = station.qso_revision
+                saved_qso = station.saved_qso
+                if saved_qso:
+                    history.retain_contact(saved_qso["call"], decoder.snapshot()[0])
+                qso_until = now + 3.5
+            if station.status != last_station_status:
+                last_station_status = station.status
+                if not station.active and station.status not in (
+                    "Receive only",
+                    "Transmit stopped",
+                ):
+                    notify(station.status)
+            profile = rx.radio_state.get("profile", DEFAULT_PROFILE)
+            bands = [
+                (name, hz)
+                for name, hz in BANDS
+                if any(low <= hz <= high for _, low, high in profile["bands"])
+            ]
+            revision = getattr(rx, "session_revision", 0)
+            if configured and revision != session_revision:
+                from telemetry_recovery import telemetry_fault
+                if not ((getattr(station,"recovering",False) is True or getattr(getattr(station,"sequence",None),"enabled",False)) and (
+                    not rx.radio_state.get("tx_fault") or telemetry_fault(rx.radio_state.get("tx_fault")))):
+                    stop_tx()
+                decoder.activate(False, clear=True)
+                ready = configured = False
+                pending_autotune = False
+                dial = None
+                band = None
+                band_required = False
+                history = History()
+            session_revision = revision
+            if (
+                rx.frequency is not None
+                and "mode" in rx.radio_state
+                and (not profile["nr"] or "nr" in rx.radio_state)
+                and not configured and not band_required
+            ):
+                if previous is None:
+                    previous = (rx.frequency, rx.radio_state.get("modulation", rx.radio_state["mode"]), rx.radio_state.get("nr"))
+                if any(hz == rx.frequency for _, hz in bands):
+                    dial = rx.frequency
+                    radio_adjusted = True
+                    rx.command("ft8_receive") if profile.get("ft8_data_mode") else rx.command("mode", 1)
+                    if rx.radio_state.get("nr"):
+                        rx.command("nr")
+                    configured = True
+                    pending_autotune = first_entry
+                    first_entry = False
+                elif bands:
+                    band_required = True
+                    panel = None
+                    band = min(range(len(bands)), key=lambda i: abs(bands[i][1]-rx.frequency))
+            receiving = (
+                configured
+                and rx.busy()
+                and rx.frequency == dial
+                and rx.radio_state.get("mode") == 1
+                and (not profile.get("ft8_data_mode") or (rx.radio_state.get("data_mode") == profile["ft8_data_mode"] and all(rx.radio_state.get(name) == 0 for name in profile.get("tx_controls", {}))))
+                and not rx.radio_state.get("ptt", False)
+            )
+            # Do not reset the decoder at each TX/RX transition: audio gap recovery
+            # discards partial periods automatically, preserving decoded history.
+            if not ready and receiving:
+                decoder.activate()
+                ready = True
+            if ready and not rx.busy():
+                decoder.activate(False)
+                ready = False
+            messages, status, progress = decoder.snapshot()
+            if map_reports is not None:
+                map_reports.add_decodes(messages, dial, mode)
+            current_band = next((name for name, hz in bands if hz == dial), "")
+            worked = logbook.worked_calls(current_band, settings) if settings.get("hide_worked") else ()
+            history.update(messages, settings["callsign"], worked, getattr(station, "current_partner", ""), show_all=settings.get("show_all_decodes", False))
+            if (
+                held is not None
+                and now >= next_repeat
+                and panel is None
+                and band is None
+            ):
+                history.move(held)
+                next_repeat = now + 0.12
+            if now - last_frame >= (0.5 if panel == "map" else 0.08):
+                if band is not None:
+                    image, draw = menu_frame(
+                        display, "Select " + mode + " band", f"{bands[band][1]/1e6:.3f} MHz · " + ("USB-D" if profile.get("ft8_data_mode") else "USB")
+                    )
+                    for i, (label, hz) in enumerate(bands):
+                        x, y = 12 + i % 3 * 102, 52 + i // 3 * 23
+                        draw.rounded_rectangle(
+                            (x, y, x + 94, y + 22),
+                            4,
+                            fill=CARD,
+                            outline=GREEN if i == band else CARD,
+                        )
+                        draw.text(
+                            (x + 8, y + 3),
+                            label,
+                            font=display.fonts["small"],
+                            fill=WHITE,
+                        )
+                    draw.text((12, 151), "Z / C choose · Enter begin · Esc exit" if band_required else "Z / C choose · Enter · Esc back", font=display.fonts["small"], fill=MUTED)
+                elif panel == "map":
+                    from map_view import compact_frame
+                    map_rows = map_state.rows(logbook)
+                    tx_label = (mode + " TX") if rx.radio_state.get("ptt") else (mode + " armed" if station.active else "")
+                    image = compact_frame(display,map_state,map_rows,map_reports.status,tx=tx_label,info=map_info)
+                    if rx.radio_state.get("tx_fault") and not getattr(station, "recovering", False):
+                        image = notice_popup(display,image,"TX stopped",str(rx.radio_state["tx_fault"]),warning=True)
+                elif panel is not None:
+                    title = {
+                        "menu": mode + " Menu",
+                        "logging": "Logging",
+                        "sync": "Sync Log",
+                        "station": "Station settings",
+                        "wavelog": "Wavelog",
+                        "qrz": "QRZ",
+                        "local": "Local contacts",
+                        "help": mode + " shortcuts",
+                        "manual": "Record QSO",
+                    }[panel]
+                    subtitle = (
+                        station.clock_status
+                        if panel == "menu"
+                        else (
+                            logbook.status
+                            if panel in ("logging", "local")
+                            else "Enter edit · Esc back"
+                        )
+                    )
+                    if panel == "menu" and dial is not None:
+                        title = mode + " Menu · " + next((name for name,hz in bands if hz == dial), "")
+                    if panel == "menu" and history.current() is not None:
+                        title = "Selected decode"
+                        subtitle = message_country(history.current()) + " · " + history.current().text
+                    if panel == "manual":
+                        subtitle = "Review exchanged reports, then save"
+                    if panel == "sync":
+                        subtitle = logbook.history_status
+                    image, draw = menu_frame(display, title, subtitle[:43])
+                    if panel in ("menu", "logging"):
+                        items = list(menu_items) if panel == "menu" else log_items
+                    elif panel == "sync":
+                        items = ["Sync with Wavelog", "Sync with QRZ", "Back"]
+                    elif panel == "help":
+                        items = [
+                            "↑: previous decode" if runtime_target()=="desktop" else "F / Fn+F: previous decode",
+                            "↓: next decode" if runtime_target()=="desktop" else "X / Fn+X: next decode",
+                            "Gold rows: your callsign",
+                            "Receive only · use Log for QSOs",
+                        ]
+                    elif panel == "local":
+                        items = [
+                            f"{time.strftime('%m/%d %H:%M',time.gmtime(q['end']))} {q['call']} {q['band']}"
+                            for q in logbook.recent()
+                        ] or ["No completed contacts"]
+                    else:
+                        items = []
+                        for label, key in fields[panel]:
+                            if key in ("save", "sync_log"):
+                                items.append(label)
+                                continue
+                            value = (manual_form if panel == "manual" else settings)[
+                                key
+                            ]
+                            if isinstance(value, bool):
+                                items.append(label)
+                                continue
+                            elif key.endswith("_key"):
+                                value = "•" * min(16, len(str(value))) or "(not set)"
+                            else:
+                                value = str(value)[-23:] or "(not set)"
+                            items.append(
+                                label
+                                + ": "
+                                + value
+                                + (
+                                    "▏"
+                                    if editing and fields[panel][choice][1] == key
+                                    else ""
+                                )
+                            )
+                    first = max(0, min(choice - 4, len(items) - 6))
+                    for row, index in enumerate(
+                        range(first, min(first + 6, len(items)))
+                    ):
+                        y = 52 + row * 16
+                        if not editing:
+                            delta=index-choice
+                            display.pointer_regions.append(((8,y,312,y+16), [(33 if delta<0 else 45,1)]*abs(delta)+[(28,1),(28,0)]))
+                        active_item = panel == "menu" and items[index].startswith(("Stop Auto CQ", "Stop POTA Hunt"))
+                        if index == choice or active_item:
+                            draw.rounded_rectangle(
+                                (8, y, 312, y + 16), 3, fill=("#715522" if getattr(station, "recovering", False) else "#285c43") if active_item else CARD, outline=GREEN if index == choice else None
+                            )
+                        draw.text(
+                            (14, y),
+                            items[index][:45],
+                            font=display.fonts["small"],
+                            fill=GREEN if index == choice else WHITE,
+                        )
+                        if panel in fields and index < len(fields[panel]):
+                            toggle_key = fields[panel][index][1]
+                            toggle_value = settings.get(toggle_key)
+                            if isinstance(toggle_value, bool):
+                                draw.rounded_rectangle((272,y+2,307,y+14),6,fill=GREEN if toggle_value else "#40515b")
+                                x = 295 if toggle_value else 274
+                                draw.ellipse((x,y+3,x+10,y+13),fill=BG if toggle_value else WHITE)
+                    bottom = (
+                        station.status
+                        if panel == "menu"
+                        else (
+                            " · ".join(logbook.summary())
+                            if panel == "logging"
+                            else "F / X select · Enter · Tab / Esc back"
+                        )
+                    )
+                    draw.text(
+                        (12, 152),
+                        bottom[:43],
+                        font=display.fonts["small"],
+                        fill=MUTED,
+                    )
+                else:
+                    transmitting = bool(
+                        rx.radio_state.get("ptt", False)
+                        or rx.radio_state.get("tuner") == 2
+                    )
+                    image = ft8_frame(
+                        display,
+                        history,
+                        settings["callsign"],
+                        ready,
+                        rx.status,
+                        (time.time() % spec.period) / spec.period if transmitting else progress,
+                        transmitting,
+                        armed=station.active,
+                        auto_active=getattr(station, "auto_active", False),
+                        auto_label=getattr(station, "automation_label", "AUTO"),
+                        recovering=getattr(station, "recovering", False),
+                        dial_hz=dial,
+                        mode=mode,
+                        meters=rx.radio_state,
+                        power_set=int(settings["tx_power_w"]),
+                        fault=rx.radio_state.get("tx_fault"),
+                    )
+                if now < toast_until and not rx.radio_state.get("tx_fault"):
+                    warning = any(word in toast.lower() for word in ("failed", "error", "lost", "not confirmed", "timed out", "unavailable", "blocked"))
+                    image = notice_popup(display, image, "Attention" if warning else "x6x00zero", toast, warning=warning)
+                if saved_qso and now < qso_until and not rx.radio_state.get("tx_fault"):
+                    image = qso_popup(display, image, saved_qso)
+                display.present(image)
+                last_frame = now
+            display.text_input = editing
+            for key, pressed in keys_ready(keyboard, 0.01):
+                if key in (KEY_FN, KEY_CARDPUTER_FN):
+                    fn = bool(pressed)
+                    continue
+                if key in (42, 54):
+                    (shift.add if pressed else shift.discard)(key)
+                    continue
+                if not pressed:
+                    if key in (33, 45, 103, 108, 482):
+                        held = None
+                    continue
+                if key == 28 and pressed == 1 and rx.radio_state.get("tx_fault"):
+                    station.action("clear_fault")
+                    notify("Checking radio RX to clear warning")
+                    continue
+                if key == 28 and pressed == 1 and now < toast_until and any(word in toast.lower() for word in ("failed", "error", "lost", "not confirmed", "timed out", "unavailable", "blocked")):
+                    toast_until = 0
+                    continue
+                if panel == "map":
+                    from map_view import compact_key
+                    if map_info and key in (1,15,28,23):
+                        map_info=False
+                    elif key in (1,15):
+                        panel=None
+                    elif key==23 and pressed==1:
+                        map_info=not map_info
+                    elif key==57 and pressed==1:
+                        stop_tx()
+                        notify("Transmit stopped")
+                    else:
+                        compact_key(map_state,key,map_rows)
+                    last_frame=0
+                    continue
+                if editing:
+                    label, field = fields[panel][choice]
+                    editing_values = manual_form if panel == "manual" else settings
+                    if key == 1:
+                        editing_values[field] = original
+                        editing = False
+                    elif key == 28 and pressed == 1:
+                        try:
+                            if panel == "station":
+                                settings["callsign"] = settings["callsign"].upper()
+                                settings["grid"] = settings["grid"].upper()
+                                validate_station(
+                                    {
+                                        **settings,
+                                        "callsign": settings["callsign"] or "K1ABC",
+                                        "grid": settings["grid"] or "FN42",
+                                    }
+                                )
+                            if (
+                                panel == "wavelog"
+                                and settings["wavelog_url"]
+                                and not settings["wavelog_url"].startswith("https://")
+                            ):
+                                raise ValueError("API URL must use HTTPS")
+                            if field == "tx_power_w":
+                                maximum = profile.get("rated_power_w", 100)
+                                minimum = 1
+                                if int(editing_values[field]) < minimum:
+                                    raise ValueError(f"Radio minimum is {minimum} W")
+                                if int(editing_values[field]) > maximum:
+                                    raise ValueError(f"Radio maximum is {maximum} W")
+                                rx.command("ft8_power", int(editing_values[field]))
+                            if panel != "manual":
+                                if str(settings["tx_hz"]).strip().lower() == "auto":
+                                    settings["tx_hz"] = "Auto"
+                                save_settings(settings)
+                            editing = False
+                        except ValueError as error:
+                            notify(error)
+                    elif key == 14:
+                        editing_values[field] = editing_values[field][:-1]
+                    elif (char := text_character(key, shift)) is not None:
+                        if len(editing_values[field]) < 256:
+                            editing_values[field] += char
+                    continue
+                direction = (
+                    -1
+                    if key in (33, 103, 44, 105, 482)
+                    else (1 if key in (45, 108, 46, 106) else 0)
+                )
+                if band is not None:
+                    if key == 1 and band_required:
+                        return
+                    if key in (1, 15):
+                        if not band_required:
+                            band = None
+                    elif direction:
+                        band = (band + direction) % len(bands)
+                    elif key == 28 and pressed == 1:
+                        stop_tx()
+                        dial = bands[band][1]
+                        band_required = False
+                        configured = True
+                        first_entry = False
+                        radio_adjusted = True
+                        decoder.activate(False, clear=True)
+                        ready = False
+                        history = History()
+                        pending_autotune = True
+                        rx.tune(dial)
+                        rx.command("ft8_receive") if profile.get("ft8_data_mode") else rx.command("mode", 1)
+                        if rx.radio_state.get("nr"):
+                            rx.command("nr")
+                        band = None
+                    continue
+                if not configured:
+                    if key == 1 and pressed == 1:
+                        return
+                    continue
+                if panel is not None:
+                    if key in (1, 15):
+                        if panel == "menu":
+                            panel = None
+                        elif panel == "logging":
+                            show_panel("menu")
+                        elif panel == "sync":
+                            show_panel("station")
+                        elif panel in ("wavelog", "qrz", "local"):
+                            show_panel("logging")
+                        else:
+                            show_panel("menu")
+                    elif direction:
+                        count = (
+                            len(menu_items)
+                            if panel == "menu"
+                            else (
+                                len(log_items)
+                                if panel == "logging"
+                                else (
+                                    max(1, len(logbook.recent()))
+                                    if panel == "local"
+                                    else 3 if panel == "sync" else 4 if panel == "help" else len(fields[panel])
+                                )
+                            )
+                        )
+                        choice = (choice + direction) % count
+                    elif key == 28 and pressed == 1:
+                        if panel == "menu":
+                            action = menu_items[choice]
+                            if action == "Map":
+                                show_map()
+                            elif action == "Bands":
+                                stop_tx()
+                                band = min(
+                                    range(len(bands)),
+                                    key=lambda i: abs(bands[i][1] - dial),
+                                )
+                                panel = None
+                            elif action == "Settings":
+                                stop_tx()
+                                show_panel("station")
+                            elif action == "Logging":
+                                show_panel("logging")
+                            elif action == "Record QSO":
+                                selected = history.current()
+                                if selected is None:
+                                    notify("Highlight a contact decode first")
+                                else:
+                                    try:
+                                        stop_tx()
+                                        manual_meta = contact_draft(
+                                            settings,
+                                            decoder.snapshot()[0],
+                                            selected,
+                                            dial,
+                                        )
+                                        manual_form = {
+                                            k: (
+                                                ""
+                                                if manual_meta[k] is None
+                                                else str(manual_meta[k])
+                                            )
+                                            for k in (
+                                                "call",
+                                                "grid",
+                                                "sent",
+                                                "received",
+                                            )
+                                        }
+                                        show_panel("manual")
+                                    except ValueError as error:
+                                        notify(error)
+                            elif action == "Help":
+                                show_panel("help")
+                            else:
+                                panel = None
+                        elif panel == "logging":
+                            action = log_items[choice]
+                            if action in ("Wavelog", "QRZ"):
+                                show_panel(action.lower())
+                            elif action == "Test connections":
+                                logbook.status = "Checking connections"
+                                threading.Thread(
+                                    target=test_logging, daemon=True
+                                ).start()
+                            elif action == "Sync pending":
+                                logbook.sync()
+                            elif action == "Local log":
+                                show_panel("local")
+                            elif action == "Sync Log":
+                                show_panel("sync")
+                            else:
+                                show_panel("menu")
+                        elif panel == "sync":
+                            if choice == 2:
+                                show_panel("station")
+                            else:
+                                try:
+                                    logbook.sync_history(("wavelog", "qrz")[choice], dict(settings))
+                                except ValueError as error:
+                                    notify(error)
+                        elif panel in fields:
+                            field = fields[panel][choice][1]
+                            if panel == "manual":
+                                if field == "save":
+                                    try:
+                                        qso = finalize_contact(
+                                            {**manual_meta, **manual_form}
+                                        )
+                                        station.action("record_qso", qso, dial)
+                                        history.follow_bottom()
+                                        panel = None
+                                        notify("Saving QSO…")
+                                    except ValueError as error:
+                                        notify(error)
+                                else:
+                                    original = manual_form[field]
+                                    editing = True
+                            elif field == "sync_log":
+                                show_panel("sync")
+                            elif isinstance(settings[field], bool):
+                                settings[field] = not settings[field]
+                                save_settings(settings)
+                            elif field == "cq_period":
+                                settings[field] = (
+                                    "Odd" if settings[field] == "Even" else "Even"
+                                )
+                                save_settings(settings)
+                            else:
+                                original = settings[field]
+                                editing = True
+                    continue
+                if key == 15 and pressed == 1:
+                    show_panel("menu")
+                elif key == 50 and pressed == 1:
+                    show_map()
+                elif direction:
+                    if pressed == 2 and held is not None:
+                        continue
+                    history.move(direction)
+                    if pressed == 1:
+                        held = direction
+                        next_repeat = now + 0.35
+                elif key == 1 and pressed == 1:
+                    return
+                elif key == 28 and pressed == 1:
+                    notify("Receive only · Tab for Record QSO")
+                # B is retained as a convenience, with all band changes cancelling TX.
+                elif key == 48 and pressed == 1 and bands:
+                    stop_tx()
+                    band = min(range(len(bands)), key=lambda i: abs(bands[i][1] - dial))
+    finally:
+        with ExitStack() as cleanup:
+            if map_reports is not None:
+                cleanup.callback(map_reports.close)
+            cleanup.callback(logbook.close)
+            cleanup.callback(decoder.close)
+            cleanup.callback(stop_receiver, rx, before_disconnect=restore_radio)
+            cleanup.callback(decoder.activate, False)
+            cleanup.callback(station.close)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--configure", metavar="HOST")
+    modes.add_argument("--test-audio", type=float, metavar="SECONDS")
+    modes.add_argument("--macos-check", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--check-display", action="store_true", help=argparse.SUPPRESS)
+    frontend=parser.add_mutually_exclusive_group()
+    frontend.add_argument("--desktop", action="store_true", help="Use the Linux desktop window")
+    frontend.add_argument("--cardputer", action="store_true", help="Use the Cardputer LCD and keypad")
+    parser.add_argument("--fullscreen", action="store_true", help="Start the desktop window fullscreen")
+    parser.add_argument("--audio-device", help="ALSA playback device (default: pulse)")
+    parser.add_argument("--port", default=None)
+    parser.add_argument("--model", choices=RADIO_CHOICES, default=None)
+    parser.add_argument("--remote-port", default=None)
+    args = parser.parse_args()
+    desktop = args.desktop or (not args.cardputer and (os.environ.get("X6X00ZERO_PLATFORM") == "desktop" or not Path("/dev/fb_lcd").exists()))
+    if desktop:
+        os.environ["X6X00ZERO_PLATFORM"] = "desktop"
+    if args.audio_device:
+        global SPEAKER
+        SPEAKER = args.audio_device
+        os.environ["X6X00ZERO_AUDIO_DEVICE"] = args.audio_device
+    if args.macos_check:
+        if not is_macos():
+            parser.error("--macos-check requires macOS")
+        from ft8 import decoder_path
+        from macos_audio import capture_devices
+        import platform
+        helper = decoder_path()
+        required = [helper, helper.with_name("x6x00zero-ft8-encode"), Path(__file__).with_name("radios.json")]
+        # In source checkouts the catalog is beside this entry as well.
+        assert all(p.is_file() for p in required), "Missing bundled helpers/catalog"
+        print(json.dumps({"version": VERSION, "machine": platform.machine(), "helpers": True, "microphones": len(capture_devices())}))
+    elif args.configure:
+        values = [args.configure, args.port or "50001", args.remote_port or "50002", args.model or "X6100"]
+        connection(values)
+        save(values)
+    elif args.test_audio is not None:
+        if not 0 < args.test_audio <= 120:
+            parser.error("--test-audio requires 0 < seconds <= 120")
+        rx = Receiver(lambda status: print(status, flush=True))
+        rx.start(connection(load()))
+        try:
+            rx.thread.join(timeout=args.test_audio)
+        finally:
+            rx.stop.set()
+            rx.thread.join()
+        print(f"RX packets {rx.packets}, audio bytes queued {rx.written}, queue drops {rx.dropped}")
+        return int(rx.busy() or not rx.written or rx.status != "Disconnected")
+    else:
+        if not args.check_display:
+            from wifi_power import ensure_disabled
+            global WIFI_POWER_WARNING
+            WIFI_POWER_WARNING = ensure_disabled()
+        def exit_on_signal(*_):
+            # A second close signal must not interrupt RF/socket cleanup.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, exit_on_signal)
+        signal.signal(signal.SIGINT, exit_on_signal)
+        if desktop:
+            from desktop import run
+            run(globals(), fullscreen=args.fullscreen)
+            return 0
+        with open("/dev/fb_lcd", "r+b", buffering=0) as lcd:
+            if args.check_display:
+                Display(lcd.fileno()).render(load(), None, False, "Disconnected", 60, False, None, None, None, False)
+            else:
+                with open_keyboard() as keyboard:
+                    home(lcd.fileno(), keyboard.fileno())
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except RestartApp:
+        os.execv(sys.executable, [sys.executable, __file__])
+    except (RadioError, OSError, ValueError) as error:
+        sys.exit(str(error))

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=x6x00zero
+Comment=Network radio, waterfall, CW, FT8 and onboard logbook
+Exec=x6x00zero --desktop
+Icon=x6x00zero
+Terminal=false
+Categories=Network;HamRadio;
+Keywords=Xiegu;OpenX6X00;SDR;FT8;FT4;CW;Linux;uConsole;
+StartupWMClass=x6x00zero

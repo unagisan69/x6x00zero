@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name={{APP_NAME}}
+Comment=Receive Xiegu OpenX6X00 radio over LAN
+Exec={{APP_EXEC}}
+Icon={{APP_ICON}}
+Terminal={{APP_TERMINAL}}
+Sysplause={{APP_SYSPLAUSE}}

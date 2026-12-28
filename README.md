@@ -1,0 +1,57 @@
+# x6x00zero
+
+Receive-only companion for Xiegu X6100 and X6200 radios running
+[OpenX6X00](https://github.com/Guru-RF/OpenX6X00). Derived from
+[ICOMzero](https://github.com/unagisan69/ICOMzero/tree/c13e26ee853bbbcf9830f9cc8b9daa05fdfe6b98)
+under GPL-3.0-only. Separate app, profiles, update channel and logbook.
+
+![Home](docs/images/home.png) ![Live X6100 spectrum](docs/images/waterfall.png)
+
+## Connect
+
+1. Use a trusted local network. Enable TCI on the radio for audio and tuning
+   and Remote for the spectrum. These WebSockets are unencrypted. Do not
+   expose them to the public internet.
+2. In Settings select X6100 or X6200. Set Host to the radio's name or IPv4
+   address. Defaults are x6100.local, TCI control port 50001 and Remote port
+   50002. Use the IP address if mDNS does not work. The firmware identifies
+   itself as OpenX6X00, so the model label follows the selected profile.
+3. Connect in Radio. On Cardputer use Enter to start or stop, Z/C to tune,
+   B for bands, M for sideband, S for settings, Fn+F/X for zoom, Fn+S/D
+   for volume, Fn+A for mute and Tab for help. The radio must allow TCI
+   control for tuning. View-only sessions follow the radio's controls.
+4. CW can change the radio mode and frequency. FT8 and FT4 use DIGU and
+   designated band frequencies. Choose the band when prompted. Keep the
+   device clock synchronized. Digital reception is silent. Tab opens the
+   menu for maps, display settings and manual contacts. No transmit, tuner
+   or keyer commands are implemented in this transport.
+
+Map uses PSK Reporter and local decodes. Online reports, updates and optional
+QRZ/Wavelog sync need internet access. Log supports manual entry, ADIF import
+and ADIF, ADX and CSV export. Settings and logs live under ~/.config/x6x00zero
+on Linux or ~/Library/Application Support/x6x00zero on macOS. Keep these private.
+
+## Install
+
+Use the [release downloads](https://github.com/unagisan69/x6x00zero/releases).
+Verify with SHA256SUMS. Cardputer Zero takes x6x00zero_*_arm64.deb (store code
+X6ZR). For Debian desktops install x6x00zero-desktop for amd64 or arm64
+(uConsole) with sudo apt install ./filename.deb. Linux startup disables
+Wi-Fi power saving when supported and saves that preference for active
+NetworkManager connections. The narrow sudo helper is installed with the app.
+On Apple Silicon macOS 26+ open the DMG and drag x6x00zero into Applications.
+This local build is ad-hoc signed and unnotarized. Gatekeeper may prompt.
+
+## Development
+
+Use Python 3 with NumPy, Pillow, websocket-client, paho-mqtt and Tk for desktop.
+See packaging/meta.env for Cardputer dependencies, packaging/build-desktop.sh
+for desktop dependencies and packaging/macos/requirements.txt for Mac.
+Run make check test with a native C compiler. The Mac runner is tests/run_macos.py.
+On Linux use make package-desktop or, on ARM64, make package APPBUILDER=/path/to/AppBuilder.
+For macOS use Xcode 26+ and bash packaging/build-macos.sh in a prepared virtual environment.
+Native decoder, FFT, geographic datasets and updater notices are included under
+vendor and docs. Legacy protocol fixtures in tests are excluded from packages.
+
+Live validation used an X6100 for audio, waterfall and FT8 reception.
+X6200 compatibility uses the shared firmware protocol and awaits hardware testing.

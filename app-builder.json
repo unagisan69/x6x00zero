@@ -1,0 +1,45 @@
+{
+  "package_name": "x6x00zero",
+  "version": "0.1.0",
+  "app_name": "x6x00zero",
+  "bin_name": "x6x00zero",
+  "description": "OpenX6X00 radio receiver for Xiegu X6100 and X6200",
+  "store": {
+    "summary": "Xiegu X6100/X6200 receiver with waterfall, CW, FT8/FT4, map and log.",
+    "description": "Listen to a Xiegu X6100 or X6200 running OpenX6X00 over your local network. Enable TCI on the radio for audio and tuning, and Remote for the live waterfall. Set the radio host in Settings. Defaults are x6100.local, TCI port 50001 and Remote port 50002. Use the radio IP address if local name lookup is unavailable.\n\nRadio supports band presets, tuning steps, zoom, volume and mute. CW provides a tone decoder and history. FT8 and FT4 decode locally using DIGU audio. Use Map to view reception reports and Log to review, enter, export or sync contacts. Internet access is needed for remote reports, optional Wavelog or QRZ sync and updates.\n\nReceive only. Selecting a band, CW or a digital mode can change the radio frequency or mode when TCI permits control. No voice, keyer, tuner or digital transmission. Tested with an X6100. X6200 uses the same firmware interface and awaits hardware validation. Linux startup attempts to disable Wi-Fi power saving and persists that preference for active NetworkManager profiles.",
+    "categories": [
+      "Radio & Comms"
+    ],
+    "screenshots": [
+      "docs/images/home.png",
+      "docs/images/waterfall.png"
+    ],
+    "icon": "docs/images/icon.png",
+    "license": "GPL-3.0-only",
+    "source_repo": "https://github.com/unagisan69/x6x00zero",
+    "author": {
+      "github": "unagisan69",
+      "display_name": "unagisan69"
+    },
+    "share_code": "X6ZR",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": false,
+      "external_display": false
+    },
+    "locales": {
+      "zh-CN": {
+        "title": "x6x00zero",
+        "summary": "适用于 OpenX6X00 的 X6100/X6200 接收、瀑布图、CW、FT8/FT4 解码及日志。"
+      },
+      "ja": {
+        "title": "x6x00zero",
+        "summary": "OpenX6X00 搭載 X6100/X6200 用の受信、ウォーターフォール、CW・FT8・FT4 解読とログ。"
+      }
+    }
+  }
+}
