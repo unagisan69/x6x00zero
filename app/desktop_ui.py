@@ -775,6 +775,7 @@ class DesktopApp(DesktopLog):
         )
         self.button(bar, "− Tune", lambda: self.tune(-1)).pack(side="left", padx=5)
         self.button(bar, "+ Tune", lambda: self.tune(1)).pack(side="left")
+        self.button(bar, "Tune ATU (RF)", lambda: self.radio_command("tuner")).pack(side="left", padx=4)
         self.button(bar, "Zoom −", lambda: self.change_zoom(-1)).pack(
             side="left", padx=(20, 5)
         )
@@ -1160,6 +1161,7 @@ class DesktopApp(DesktopLog):
         auto.pack(side="left", padx=3)
         self.automation_buttons["auto_cq"] = (auto, "Auto CQ")
         self.button(bar, "Call CQ", lambda: self.ft8_action("cq")).pack(side="left", padx=3)
+        self.button(bar, "Tune antenna (RF)", lambda: self.ft8_action("tuner")).pack(side="left", padx=3)
         self.style.configure(
             "ActiveMode.TButton", background="#285c43", foreground="#e0ffe9"
         )
@@ -2186,7 +2188,7 @@ class DesktopApp(DesktopLog):
                         else s.mode.upper()
                     )
                     + " · "
-                    + (rx.radio_state.get("remote_error") or ("Exit " + rx.radio_state["remote_app"] + " on radio" if rx.radio_state.get("remote_app") else rx.status))
+                    + (rx.radio_state.get("remote_error") or rx.radio_state.get("atu_status") or ("Exit " + rx.radio_state["remote_app"] + " on radio" if rx.radio_state.get("remote_app") else rx.status))
                 )
             else:
                 label = "No radio session · " + self.store.active()["name"]

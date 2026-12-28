@@ -90,11 +90,142 @@ def subscribe(ws, host, port):
     ws.send("ft8 wf 1")
 
 
+class PanelVolume:
+    """Coalesce keypad presses while a Remote panel update is in flight."""
+
+    def __init__(self):
+        self.maximum = self.level = self.target = None
+        self.previous = 1
+        self.until = 0
+        self.dirty = False
+        self.lock = threading.Lock()
+
+    def observe(self, level):
+        with self.lock:
+            self.level = level
+            if level == self.target and not self.dirty:
+                self.target = None
+
+    def adjust(self, step):
+        with self.lock:
+            if (
+                type(self.level) is not int
+                or not self.maximum
+                or not 0 <= self.level <= self.maximum <= 100
+            ):
+                return "Waiting for radio volume"
+            now = time.monotonic()
+            level = (
+                self.target
+                if self.target is not None and now < self.until
+                else self.level
+            )
+            if step:
+                level = max(0, min(self.maximum, level + step))
+            elif level:
+                self.previous, level = level, 0
+            else:
+                level = min(self.previous, self.maximum)
+            self.target = level
+            self.until = now + 1
+            self.dirty = True
+            return f"Radio volume {level}/{self.maximum}" if level else "Radio muted"
+
+    def flush(self, ws, permitted):
+        with self.lock:
+            if not self.dirty:
+                return
+            self.dirty = False
+            if not permitted or time.monotonic() >= self.until:
+                self.target = None
+                return
+            level = self.target
+        ws.send(f"set vol {level}")
+
+
+class AntennaTune:
+    """One internal ATU press. The Remote 'tune' lease is for external tuners."""
+
+    def __init__(self, dial, now):
+        self.dial = dial
+        self.phase = "settle"
+        self.after = now + 0.6
+        self.deadline = now + 4
+        self.held = False
+        self.cancelled = self.finished = False
+        self.status = "ATU pending · transmits RF"
+
+    def release(self, ws):
+        if self.held:
+            ws.send("key ATU 0")
+            self.held = False
+
+    def step(self, ws, now, p, permitted, disarm=False):
+        """Return a terminal status or None while waiting for panel feedback."""
+        if self.cancelled and self.phase in ("settle", "disarm", "enable"):
+            return "ATU cancelled"
+        if (
+            self.cancelled
+            or not permitted
+            or p.get("freq") != self.dial
+            or p.get("tune") != 0
+            or p.get("atu") not in (0, 1)
+            or p.get("tx") not in (0, 1)
+            or now > self.deadline
+        ):
+            self.release(ws)
+            return "ATU interrupted · check radio"
+        if self.phase in ("press", "wait", "carrier"):
+            if disarm:
+                self.release(ws)
+                return "ATU interrupted · check TX"
+            if p["tx"]:
+                self.release(ws)
+                if self.phase != "carrier":
+                    self.phase = "carrier"
+                    self.deadline = now + 30
+                    self.status = "ATU tuning · monitor radio"
+            elif self.phase == "carrier":
+                self.finished = bool(p["atu"])
+                return (
+                    "ATU back in RX · check SWR"
+                    if p["atu"]
+                    else "ATU off · check radio"
+                )
+            elif self.held and now >= self.after:
+                self.release(ws)
+                self.phase = "wait"
+            return None
+        if p["tx"] or (disarm and self.phase == "enable"):
+            return "ATU skipped · TX busy"
+        if disarm:
+            if self.phase != "disarm":
+                ws.send("ft8 stop")
+                self.phase = "disarm"
+            return None
+        if now < self.after:
+            return None
+        if not p["atu"]:
+            if self.phase != "enable":
+                ws.send("set atu 1")
+                self.phase = "enable"
+            return None
+        # A long press runs the radio's own cycle. Release cannot abort a
+        # cycle already underway. Never retry a missing acknowledgement.
+        self.held = True
+        self.phase = "press"
+        self.after = now + 1.6
+        self.deadline = now + 6
+        self.status = "ATU starting · monitor radio"
+        ws.send("key ATU 1")
+        return None
+
+
 class RemoteDigital:
     """One worker owns Remote. The two interfaces share this live session."""
 
     native = True
-    recovering = tuning = tx_enabled = False
+    recovering = tx_enabled = False
     current_partner = saved_qso = scope = None
     qso_revision = session_revision = 0
     clock_status = "Radio clock"
@@ -107,6 +238,7 @@ class RemoteDigital:
         self.status = "Connecting Remote"
         self.panel = {}
         self.ft = {}
+        self.volume = PanelVolume()
         self.radio_state = {}
         self.frequency = None
         self.control = self.authorized = self.may_tx = False
@@ -118,7 +250,9 @@ class RemoteDigital:
         self.meter = self.last_row = -float("inf")
         self.started = self.stop_due = self.pending = None
         self.owned = self.opened = False
-        self.retuned = self.claimed = self.offset_sent = False
+        self.band_steps = 0
+        self.band_pause = 0
+        self.claimed = self.offset_sent = False
         self.changes = 0
         self.tone_start = None
         self.last_ping = 0
@@ -132,6 +266,40 @@ class RemoteDigital:
         self.latest_id = 0
         self.last_log_event = None
         self.worked = set()
+        self.atu = None
+        self.atu_startup = self.atu_band = False
+        self.atu_notice = 0
+
+    @property
+    def tuning(self):
+        return self.atu is not None
+
+    def request_atu(self, dial):
+        if (
+            not self.ready
+            or not self.control
+            or not self.may_tx
+            or self.sending
+            or self.active
+            or self.auto_active
+            or self.tuning
+            or self.stop_due
+            or self.stop.is_set()
+            or self.waiting
+            or self.frequency != dial
+            or not self.valid_power()
+            or self.radio_state.get("tx_fault")
+            or self.ft.get("next")
+            or self.panel.get("atu") not in (0, 1)
+        ):
+            self.status = "ATU unavailable · check RX and control"
+            return False
+        self.atu_startup = False
+        self.offset = None
+        self.atu = AntennaTune(dial, time.monotonic())
+        self.radio_state["tuner"] = 2
+        self.status = self.atu.status
+        return True
 
     @property
     def auto_active(self):
@@ -164,6 +332,7 @@ class RemoteDigital:
             and self.control
             and self.may_tx
             and not self.sending
+            and not self.tuning
             and not self.pending
             and not self.stop_due
             and not self.target
@@ -190,6 +359,7 @@ class RemoteDigital:
     def start(self, settings):
         host, _, port, model = settings
         self.host = host
+        self.atu_startup = True
         radio_identity.refresh(host)
         self.radio_state["profile"] = PROFILES[model]
         self.thread = threading.Thread(target=self.run, args=(host, port), daemon=True)
@@ -214,7 +384,8 @@ class RemoteDigital:
     @property
     def ready(self):
         return (
-            self.ft.get("open") == 1
+            self.target is None
+            and self.ft.get("open") == 1
             and self.ft.get("proto") == self.proto
             and self.ft.get("slot") == self.spec.period * 1000
             and self.panel.get("mode") == 3
@@ -292,6 +463,8 @@ class RemoteDigital:
             role, tx, *_ = value.split()
             self.authorized = role in ("operate", "admin")
             self.may_tx = self.authorized and tx == "1"
+        elif k == "volmax":
+            self.volume.maximum = int(value)
         elif k == "pwrmax":
             maximum = float(value) / 10
             self.max_power = min(10, maximum) if math.isfinite(maximum) else 0
@@ -304,6 +477,7 @@ class RemoteDigital:
             if self.frequency != p["freq"] or self.panel.get("app") != p["app"]:
                 self.activate(clear=True)
                 self.session_revision += 1
+            self.volume.observe(p.get("vol"))
             self.panel = p
             self.frequency = p["freq"]
             self.radio_state.update(
@@ -410,12 +584,16 @@ class RemoteDigital:
             self.fault("Pair again" if "session" in value else value[:90])
 
     def fault(self, reason):
+        self.target = self.waiting = None
         self.radio_state["tx_fault"] = reason
         self.status = reason
         self.stop_tx()
 
     def stop_tx(self):
         with self.lock:
+            self.atu_startup = self.atu_band = False
+            if self.atu:
+                self.atu.cancelled = True
             self.rounds = self.offset = self.pending = None
             if self.control and (self.owned or self.active):
                 self.stop_due = time.monotonic()
@@ -427,10 +605,37 @@ class RemoteDigital:
             self.action(name)
 
     def tune(self, hz):
-        if hz in dict(self.spec.bands).values() and not self.active and self.control:
+        with self.lock:
+            if (
+                hz not in dict(self.spec.bands).values()
+                or not self.control
+                or self.tuning
+                or self.sending
+                or self.active
+                or self.auto_active
+                or self.waiting
+                or self.target
+                or self.stop_due
+                or self.radio_state.get("tx_fault")
+                or self.stop.is_set()
+                or time.monotonic() - self.meter > 2
+            ):
+                return False
+            if hz == self.frequency:
+                return True
+            self.atu_startup = False
+            self.atu_band = True
             self.target = hz
+            self.band_steps = 0
+            self.band_pause = 0
+            self.status = f"Changing band · {hz/1e6:g} MHz"
+            self.activate(clear=True)
+            return True
 
     def action(self, name, value=None, dial=None):
+        if name == "tuner":
+            with self.lock:
+                return self.request_atu(dial)
         if name == "stop":
             return self.stop_tx()
         if name == "clear_fault":
@@ -449,7 +654,10 @@ class RemoteDigital:
         if name not in ("cq", "reply", "call_selected", "auto_cq"):
             return
         with self.lock:
-            if self.stop.is_set() or self.radio_state.get("tx_fault"):
+            if self.tuning or self.atu_startup:
+                self.status = "Wait for ATU or press Stop"
+                return False
+            if self.stop.is_set() or self.target or self.radio_state.get("tx_fault"):
                 self.status = "Check radio before TX"
                 return False
             manual = name == "reply"
@@ -633,6 +841,40 @@ class RemoteDigital:
         if now - self.last_ping > 5:
             ws.send("ping")
             self.last_ping = now
+        volume_ok = self.control and self.authorized and now - self.meter < 2
+        self.radio_state["panel_volume"] = self.volume if volume_ok else None
+        self.volume.flush(ws, volume_ok)
+        if self.atu_startup and (
+            self.sending or self.active or self.recovering or now > self.ready_at + 6
+        ):
+            self.atu_startup = False
+        if self.atu:
+            allowed = (
+                self.ready
+                and self.control
+                and self.may_tx
+                and self.valid_power()
+                and not self.active
+                and not self.auto_active
+                and not f.get("next")
+                and not self.radio_state.get("tx_fault")
+                and not self.stop.is_set()
+                and not (
+                    self.sending
+                    and not p.get("tx")
+                    and self.atu.phase in ("settle", "enable", "disarm")
+                )
+            )
+            result = self.atu.step(ws, now, p, allowed, f.get("tx") != 0)
+            self.status = result or self.atu.status
+            if result:
+                failed = not self.atu.finished and not self.atu.cancelled
+                self.atu = None
+                self.radio_state["tuner"] = p.get("atu", 0)
+                self.atu_notice = now + 4
+                if failed and not self.radio_state.get("tx_fault"):
+                    self.fault(result)
+            return
         if self.offset is not None:
             if self.offset_ok():
                 ws.send(f"ft8 txfreq {self.offset}")
@@ -732,9 +974,15 @@ class RemoteDigital:
             return self.transmit(ws, now)
         if not p or not f:
             return
+        if self.target and not self.authorized:
+            return self.fault("Remote permission lost")
         if not self.authorized:
             self.status = "View only · pair Remote"
             return
+        if self.target and (
+            not self.control or self.sending or self.active or now - self.meter > 2
+        ):
+            return self.fault("Band change interrupted · check RX")
         if self.waiting:
             what, old, deadline = self.waiting
             current = dict(
@@ -742,8 +990,7 @@ class RemoteDigital:
                 open=f["open"],
                 mode=f["proto"],
                 band=p["freq"],
-                close=f["open"],
-                freq=p["freq"],
+                disarm=f["tx"],
             )[what]
             if current == old:
                 if now > deadline:
@@ -752,6 +999,10 @@ class RemoteDigital:
                     self.fault("Remote did not confirm " + what)
                 return
             self.waiting = None
+            if what == "band":
+                if (current - old) * (self.target - current) < 0:
+                    return self.fault("Requested preset unavailable")
+                self.band_pause = now + 0.35
 
         def request(what, old, cmd):
             self.waiting = what, old, now + 4
@@ -770,8 +1021,8 @@ class RemoteDigital:
             if p["app"]:
                 self.status = "Exit " + p["app"] + " on radio"
                 return
-            if self.target and p["freq"] != self.target:
-                return request("freq", p["freq"], f"set freq {self.target}")
+            if self.target:
+                return self.fault("Digital mode closed · reconnect")
             if self.opened:
                 self.status = "Closed on radio · reconnect"
                 return
@@ -786,15 +1037,35 @@ class RemoteDigital:
             request("mode", f["proto"], "ft8 mode")
             ws.send("ft8 stop")
             return
-        if self.target and p["freq"] != self.target:
-            if self.retuned:
-                self.target = None
-                return self.fault("Select band on radio")
-            self.retuned = True
-            self.opened = False
-            return request("close", 1, "ft8 close")
-        self.target = None
-        self.retuned = False
+        if self.target:
+            if now < self.band_pause:
+                return
+            if p["app"] != self.spec.name:
+                return self.fault("Check digital mode on radio")
+            if f["tx"]:
+                return request("disarm", 1, "ft8 stop")
+            if self.target != p["freq"]:
+                # Ordinary set freq/set band are locked in the digital app.
+                # Its BAND keys select the digital presets and restart RX.
+                if self.band_steps >= 32:
+                    return self.fault("Band change limit · check radio")
+                key = "BAND_UP" if self.target > p["freq"] else "BAND_DOWN"
+                self.band_steps += 1
+                request("band", p["freq"], f"key {key} 1")
+                ws.send(f"key {key} 0")
+                return
+            self.target = None
+            self.ready_at = now
+            if self.atu_band:
+                self.atu_band = False
+                self.request_atu(self.frequency)
+                return
+        if self.atu_startup and self.ready and now >= self.ready_at:
+            self.atu_startup = False
+            self.request_atu(self.frequency)
+            return
+        if now < self.atu_notice:
+            return
         info = f.get("logged") if 0 <= f.get("logged_s", -1) < 30 else ""
         self.status = (
             "Radio logged " + info
@@ -803,55 +1074,108 @@ class RemoteDigital:
         )
 
     def run(self, host, port):
-        try:
-            with contextlib.closing(connect(host, port)) as ws:
-                subscribe(ws, host, port)
-                self.ready_at = time.monotonic() + 2.5
-                last = time.monotonic()
-                try:
-                    while not self.stop.is_set():
-                        if select.select([ws.sock], [], [], 0.05)[0]:
-                            msg = ws.recv()
-                            if not msg:
-                                raise ConnectionError()
-                            last = time.monotonic()
-                            with self.lock:
-                                self.receive(msg)
-                        now = time.monotonic()
-                        if now - last > 5:
-                            raise TimeoutError()
+        delay = 1
+        while not self.stop.is_set():
+            try:
+                self.session(host, port)
+                break
+            except Exception as exc:
+                with self.lock:
+                    self.volume = PanelVolume()
+                    self.radio_state["panel_volume"] = None
+                    self.atu_startup = self.atu_band = False
+                    unsafe = (
+                        self.tuning
+                        or self.active
+                        or self.auto_active
+                        or self.sending
+                        or self.stop_due is not None
+                        or self.radio_state.get("tx_fault")
+                    )
+                    self.atu = None
+                    self.control = self.authorized = self.may_tx = False
+                    self.target = self.waiting = self.offset = None
+                    self.meter = -float("inf")
+                    self.activate(clear=True)
+                    self.session_revision += 1
+                    if unsafe:
+                        self.rounds = self.pending = None
+                        self.radio_state["tx_fault"] = (
+                            "Connection lost · verify RX on radio"
+                        )
+                        self.status = self.radio_state["tx_fault"]
+                        break
+                    self.recovering = True
+                    self.status = "Reconnecting · " + type(exc).__name__
+                    self.panel, self.ft, self.frequency = {}, {}, None
+                    self.claimed = False
+                    self.changes = 0
+                if self.stop.wait(delay):
+                    break
+                delay = min(8, delay * 2)
+        if self.active or self.sending:
+            self.radio_state["tx_fault"] = "Check radio now. Stop not confirmed"
+        self.rounds = None
+        self.control = self.recovering = False
+        self.stop.set()
+
+    def session(self, host, port):
+        with contextlib.closing(connect(host, port)) as ws:
+            subscribe(ws, host, port)
+            self.ready_at = time.monotonic() + 2.5
+            last = time.monotonic()
+            try:
+                while not self.stop.is_set():
+                    if select.select([ws.sock], [], [], 0.05)[0]:
+                        msg = ws.recv()
+                        if not msg:
+                            raise ConnectionError()
+                        last = time.monotonic()
                         with self.lock:
-                            self.tick(ws, now)
-                finally:
-                    if self.control:
-                        if self.active or self.stop_due:
-                            ws.send("ft8 stop")
-                            end = time.monotonic() + 2
-                            while (
-                                time.monotonic() < end
-                                and select.select([ws.sock], [], [], 0.4)[0]
-                            ):
-                                self.receive(ws.recv())
-                                if not self.active and not self.radio_state.get("ptt"):
-                                    break
+                            self.receive(msg)
+                    now = time.monotonic()
+                    if now - last > 5 or (
+                        now - self.ready_at > 5 and now - self.meter > 5
+                    ):
+                        raise TimeoutError()
+                    with self.lock:
                         if (
-                            self.opened
-                            and self.control
-                            and not self.active
-                            and not self.radio_state.get("ptt")
-                            and self.ft.get("open")
-                            and self.ft.get("proto") == self.proto
+                            self.recovering
+                            and self.panel
+                            and self.ft
+                            and now - self.meter < 2
                         ):
-                            ws.send("ft8 close")
-                        ws.send("control release")
-        except Exception as exc:
-            self.status = "Connection failed · " + type(exc).__name__
-        finally:
-            if self.active or self.radio_state.get("ptt"):
-                self.radio_state["tx_fault"] = "Check radio now. Stop not confirmed"
-            self.rounds = None
-            self.control = False
-            self.stop.set()
+                            self.recovering = False
+                            radio_identity.refresh(host)
+                        self.tick(ws, now)
+            finally:
+                if self.atu:
+                    self.atu.release(ws)
+                if self.control and (
+                    self.stop.is_set() or self.active or self.stop_due
+                ):
+                    if self.active or self.stop_due:
+                        ws.send("ft8 stop")
+                        end = time.monotonic() + 2
+                        while (
+                            time.monotonic() < end
+                            and select.select([ws.sock], [], [], 0.4)[0]
+                        ):
+                            self.receive(ws.recv())
+                            if not self.active and not self.radio_state.get("ptt"):
+                                break
+                    if (
+                        self.stop.is_set()
+                        and not self.tuning
+                        and self.opened
+                        and self.control
+                        and not self.active
+                        and not self.radio_state.get("ptt")
+                        and self.ft.get("open")
+                        and self.ft.get("proto") == self.proto
+                    ):
+                        ws.send("ft8 close")
+                    ws.send("control release")
 
     def strip(self, width, height):
         import numpy as np
@@ -916,7 +1240,10 @@ def radio_panel(host, port, done, scope, frequency, state, take_tune, take_comma
                 raise ValueError("Invalid pairing")
             ws.send("auth " + token)
             ws.send("panel 1")
-            control = claimed = permitted = False
+            control = claimed = permitted = may_tx = False
+            meter = -float("inf")
+            atu = None
+            volume = PanelVolume()
             p = {}
             cw = ""
             ping = 0
@@ -933,12 +1260,18 @@ def radio_panel(host, port, done, scope, frequency, state, take_tune, take_comma
                         key, _, value = msg.partition(" ")
                         if key == "role":
                             permitted = value.split()[0] in ("operate", "admin")
+                            may_tx = permitted and value.split()[1] == "1"
+                        elif key in ("m", "t"):
+                            meter = time.monotonic()
                         elif key == "ctl":
                             control = value.startswith("browser ") and value.endswith(
                                 " 1"
                             )
+                        elif key == "volmax":
+                            volume.maximum = int(value)
                         elif key == "state":
                             p = json.loads(value)
+                            volume.observe(p.get("vol"))
                             frequency(p["freq"])
                             state("ptt", bool(p["tx"]))
                             state("remote_app", p["app"])
@@ -947,27 +1280,67 @@ def radio_panel(host, port, done, scope, frequency, state, take_tune, take_comma
                             state("remote_cw", cw)
                         elif key == "err":
                             state("remote_error", value[:80])
+                            if atu:
+                                atu.cancelled = True
                 now = time.monotonic()
                 if now - ping > 5:
                     ws.send("ping")
                     ping = now
+                volume_ok = control and permitted and now - meter < 2
+                state("panel_volume", volume if volume_ok else None)
+                volume.flush(ws, volume_ok)
+                allowed = (
+                    control
+                    and may_tx
+                    and not p.get("app")
+                    and now - meter < 2
+                    and 0 < (p.get("pwr") or 0) <= 10
+                )
+                if atu:
+                    take_tune()
+                    if any(
+                        name in ("tuner_stop", "cw_stop") for name, _ in take_commands()
+                    ):
+                        atu.cancelled = True
+                    result = atu.step(ws, now, p, allowed)
+                    state("atu_status", result or atu.status)
+                    if result:
+                        state("tuner", p.get("atu", 0))
+                        atu = None
+                    continue
                 if not p or p["tx"] or p["tune"]:
+                    take_commands()
                     continue
                 if not claimed and permitted and not p["app"]:
                     claimed = True
                     ws.send("control take")
                 if not control or not permitted or p["app"]:
-                    if p["app"] or claimed and not control:
-                        take_tune()
-                        take_commands()
+                    take_tune()
+                    take_commands()
                     continue
                 hz = take_tune()
-                if hz is not None and not p["lock"] and MIN_HZ <= hz <= MAX_HZ:
-                    ws.send(f"set freq {int(hz)}")
-                for name, val in take_commands():
+                if hz is not None:
+                    state("atu_status", "")
+                    if not p["lock"] and MIN_HZ <= hz <= MAX_HZ:
+                        ws.send(f"set freq {int(hz)}")
+                commands = take_commands()
+                stopped = any(name in ("cw_stop", "tuner_stop") for name, _ in commands)
+                for name, val in commands:
                     if name == "mode" and val in modes:
                         ws.send(f"set mode {modes[val]}")
+                    elif name == "tuner" and not stopped and hz is None and not atu:
+                        dial, requested = val
+                        if not allowed or dial != p["freq"] or now - requested > 1:
+                            state("atu_status", "ATU skipped · check control and dial")
+                        else:
+                            atu = AntennaTune(dial, now)
+                            state("tuner", 2)
+                            state("atu_status", atu.status)
+            if atu:
+                atu.release(ws)
             if control:
                 ws.send("control release")
     except LINK_ERRORS + (ValueError, KeyError, TypeError):
         state("remote_error", "Remote unavailable · reconnect")
+    finally:
+        state("panel_volume", None)

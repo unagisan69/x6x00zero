@@ -45,6 +45,18 @@ WATERFALL_W, WATERFALL_H = 296, 70
 KEY_CARDPUTER_FN = 389
 KEY_FN, KEY_FN_D, KEY_FN_S = 0x1D0, 0x1E0, 0x1E3
 KEY_VOLUME_DOWN, KEY_VOLUME_UP = 114, 115
+
+
+def volume_step(key, fn):
+    if key == 113 or (fn and key == 30):
+        return 0
+    if key in (KEY_FN_S, KEY_VOLUME_DOWN) or (fn and key == 31):
+        return -1
+    if key in (KEY_FN_D, KEY_VOLUME_UP) or (fn and key == 32):
+        return 1
+    return None
+
+
 KEYS = {
     **dict(enumerate("1234567890-=", 2)),
     **dict(enumerate("qwertyuiop[]", 16)),
@@ -405,8 +417,10 @@ class Receiver:
         profile = self.radio_state.get("profile", DEFAULT_PROFILE)
         if action == "nr" and not profile["nr"]:
             return
-        if action == "tuner" and not (profile["tuner"] and profile["transmit"]):
-            return
+        if action == "tuner":
+            if not self.frequency or self.radio_state.get("ptt") is not False or self.radio_state.get("tuner") == 2:
+                return
+            value = (self.frequency, time.monotonic())
         if self.busy() and not self.stop.is_set():
             with self.tune_lock:
                 if action == "ft8_power":
@@ -419,6 +433,8 @@ class Receiver:
             return commands
 
     def change_band(self, hz):
+        if self.radio_state.get("tuner") == 2:
+            return
         self.tune(hz)
         if self.radio_state.get("mode") in (3, 7):
             self.command("mode", self.radio_state["mode"])
@@ -663,7 +679,7 @@ class Display:
                 draw.line((306,112,306,147),fill="#355361",width=2)
                 draw.line((306,y,306,min(147,y+6)),fill=GREEN,width=2)
         if volume_visible:
-            image = notice_popup(self, image, "Volume", f"{volume}%")
+            image = notice_popup(self, image, "Volume", volume if isinstance(volume, str) else f"{volume}%")
             draw = ImageDraw.Draw(image)
         if voice_status and not help_open and radio_menu is None and band is None:
             draw.rounded_rectangle((10, 131, 310, 150), 4, fill=CARD)
@@ -754,6 +770,7 @@ def ui(lcd, keyboard, cw_workspace=False):
     radio_menu = None
     help_open = False
     volume_until = 0
+    volume_text = None
     redraw = None
     next_paint = 0
     initial = time.monotonic() + 2
@@ -824,8 +841,8 @@ def ui(lcd, keyboard, cw_workspace=False):
                     else:
                         scope = None
             display.cw_workspace = cw_workspace
-            radio_status = rx.radio_state.get("remote_error") or ("Exit " + rx.radio_state["remote_app"] + " on radio" if rx.radio_state.get("remote_app") else rx.status)
-            state = (tuple(values), None, False, radio_status, 0 if rx.muted else rx.volume, busy,
+            radio_status = rx.radio_state.get("remote_error") or rx.radio_state.get("atu_status") or ("Exit " + rx.radio_state["remote_app"] + " on radio" if rx.radio_state.get("remote_app") else rx.status)
+            state = (tuple(values), None, False, radio_status, volume_text or (0 if rx.muted else rx.volume), busy,
                      rx.displayed_frequency() if busy else None, scope, band, now < volume_until,
                      {**rx.radio_state, "radio_voice_status": rx.voice.status if rx.voice.status != "Hold P to talk" else None,
                       "radio_voice_level": rx.voice.level, "cw_active": rx.radio_state.get("cw_active"), "tx_fault": rx.radio_state.get("tx_fault"), "cw_status": rx.radio_state.get("cw_status")}, help_open, radio_menu, rx.step, cw_state, cw_enabled, cw_tone, zoom)
@@ -860,17 +877,18 @@ def ui(lcd, keyboard, cw_workspace=False):
                 if ptt_held:
                     ptt_held = False
                     rx.voice.cancel()
-                if key in (KEY_FN_S, KEY_FN_D, KEY_VOLUME_DOWN, KEY_VOLUME_UP) or (fn and key in (31, 32)):
-                    increase = key in (32, KEY_FN_D, KEY_VOLUME_UP)
-                    rx.volume = min(100, max(0, rx.volume + (5 if increase else -5)))
-                    rx.muted = False
+                step = volume_step(key, fn)
+                if step is not None:
+                    volume = rx.radio_state.get("panel_volume")
+                    volume_text = volume.adjust(step) if volume else None
+                    if not volume:
+                        if step:
+                            rx.volume = min(100, max(0, rx.volume + 5 * step))
+                            rx.muted = False
+                        else:
+                            rx.muted = not rx.muted
+                        save_at = time.monotonic() + 0.3
                     volume_until = time.monotonic() + 1.4
-                    save_at = time.monotonic() + 0.3
-                    continue
-                if key == 113 or (fn and key == 30):
-                    rx.muted = not rx.muted
-                    volume_until = time.monotonic() + 1.4
-                    save_at = time.monotonic() + 0.3
                     continue
                 if cw_workspace and key == 15 and band is None:
                     picker = SettingsScreens(display, keyboard, keys_ready, text_character, ProfileStore(CONFIG))
@@ -1393,7 +1411,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
     map_rows = []
     held = None
     next_repeat = 0
-    menu_items = ["Auto CQ", "Bands", "Settings", "Logging", "Record QSO", "Map", "Help", "Call CQ", "Call selected", "Reply / continue", "Stop TX", "Back"]
+    menu_items = ["Auto CQ", "Bands", "Settings", "Logging", "Record QSO", "Map", "Help", "Call CQ", "Call selected", "Reply / continue", "Tune antenna (RF)", "Stop TX", "Back"]
     log_items = [
         "Wavelog",
         "QRZ",
@@ -1721,6 +1739,12 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     if key in (33, 45, 103, 108, 482):
                         held = None
                     continue
+                step = volume_step(key, fn)
+                if step is not None:
+                    if pressed == 1 or step:
+                        volume = rx.radio_state.get("panel_volume")
+                        notify(volume.adjust(step) if volume else "Waiting for radio control")
+                    continue
                 if pressed == 1 and key == 57 and not editing:
                     stop_tx()
                     notify("Stop requested · check RX")
@@ -1803,12 +1827,13 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                         band = (band + direction) % len(bands)
                     elif key == 28 and pressed == 1:
                         stop_tx()
-                        dial = bands[band][1]
+                        requested = bands[band][1]
+                        if rx.tune(requested) is False:
+                            notify("Wait for Remote control and RX")
+                            continue
                         band_required = False
-                        configured = True
                         ready = False
                         history = History()
-                        rx.tune(dial)
                         band = None
                     continue
                 if not configured:
@@ -1852,6 +1877,12 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                     station.action("auto_cq", None, dial)
                                 else:
                                     notify("Connect and choose a band first")
+                                panel = None
+                            elif action == "Tune antenna (RF)":
+                                if not ready or not dial:
+                                    notify("Connect and choose a band first")
+                                elif station.action("tuner", None, dial) is False:
+                                    notify(station.status)
                                 panel = None
                             elif action == "Stop TX":
                                 stop_tx()

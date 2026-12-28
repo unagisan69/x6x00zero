@@ -1,3 +1,16 @@
+# x6x00zero 0.4.4
+
+Run the internal ATU on FT8 and FT4 entry and confirmed digital band
+changes. Add manual tuning in digital modes and paired Radio/CW.
+Cardputer Fn+A/S/D control the paired radio speaker.
+Tuning transmits RF. Check the antenna and band before connecting.
+
+# x6x00zero 0.4.3 (local preview)
+
+Reconnect Remote after an idle receive disconnect. Cancel pending changes on
+connection loss and never resume a transmission. Use the radio's digital
+band keys and check each frequency change against the live panel.
+
 # x6x00zero 0.4.2
 
 Give direct callers priority over CQ repeats and calls to unanswered

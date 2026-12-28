@@ -518,6 +518,260 @@ class RemoteTests(unittest.TestCase):
         self.tick()
         self.ws.send.assert_called_once_with("ft8 cq")
 
+    def test_cardputer_volume_key_events(self):
+        import runpy
+        from pathlib import Path
+
+        app = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app/x6x00zero"))
+        step = app["volume_step"]
+        for key, code, expected in ((30, 113, 0), (31, 114, -1), (32, 115, 1)):
+            self.assertIsNone(step(key, False))
+            self.assertEqual(step(key, True), expected)
+            self.assertEqual(step(code, False), expected)
+        self.assertEqual(step(app["KEY_FN_S"], False), -1)
+        self.assertEqual(step(app["KEY_FN_D"], False), 1)
+
+    def test_digital_radio_volume_roundtrip(self):
+        self.rx.receive("volmax 55")
+        self.panel_update(vol=54)
+        self.tick()
+        volume = self.rx.radio_state["panel_volume"]
+        for steps, expected in [([1, 1], 55), ([-1, -1], 53), ([0], 0), ([0], 53)]:
+            for step in steps:
+                volume.adjust(step)
+            self.tick()
+            self.ws.send.assert_called_with(f"set vol {expected}")
+            self.panel_update(vol=expected)
+        volume.adjust(1)
+        self.rx.claimed = True
+        self.rx.receive("ctl none - 0")
+        self.tick()
+        self.assertIsNone(self.rx.radio_state["panel_volume"])
+        self.assertEqual(self.ws.send.call_count, 4)
+
+    def test_radio_panel_volume_and_manual_atu(self):
+        from native_remote import radio_panel
+
+        self.panel.update(atu=1, app="", lock=0, vol=60)
+        events = iter(
+            [
+                "role operate 1 test",
+                "volmax 100",
+                "state " + json.dumps(self.panel),
+                "ctl browser test 1",
+                "m -90",
+                "m -89",
+                "m -90",
+                "state " + json.dumps(dict(self.panel, tx=1)),
+                "state " + json.dumps(self.panel),
+                "",
+            ]
+        )
+        self.ws.recv.side_effect = lambda: next(events)
+        state = {}
+
+        def command():
+            volume = state.get("panel_volume")
+            if volume and "requested" not in state:
+                state["requested"] = True
+                volume.adjust(-1)
+                return [("tuner", (7074000, time.monotonic()))]
+            return []
+
+        done = Mock()
+        done.is_set.return_value = False
+        with patch("native_remote.connect", return_value=self.ws), patch(
+            "native_remote.token_path"
+        ) as token, patch("native_remote.radio_identity.refresh"), patch(
+            "native_remote.select.select", return_value=([1], [], [])
+        ), patch(
+            "native_remote.time.monotonic",
+            side_effect=lambda: [10, 10, 10, 10, 10, 10.2, 10.8, 12, 13][
+                self.ws.recv.call_count - 1
+            ],
+        ):
+            token.return_value.read_text.return_value = "a" * 32
+            radio_panel(
+                "test.local",
+                50002,
+                done,
+                Mock(),
+                Mock(),
+                state.__setitem__,
+                lambda: None,
+                command,
+            )
+        self.assertEqual(
+            [
+                c.args[0]
+                for c in self.ws.send.call_args_list
+                if c.args[0].startswith(("set ", "key "))
+            ],
+            ["set vol 59", "key ATU 1", "key ATU 0"],
+        )
+        self.assertEqual(state["tuner"], 1)
+
+    def panel_update(self, **changes):
+        self.panel.update(changes)
+        self.rx.receive("state " + json.dumps(self.panel))
+
+    def test_atu_on_open_both_modes_once(self):
+        for mode, dial in (("FT8", 7074000), ("FT4", 7047500)):
+            with self.subTest(mode=mode):
+                self.ws.reset_mock()
+                self.rx = r = RemoteDigital(mode)
+                with patch("native_remote.threading.Thread"), patch(
+                    "native_remote.radio_identity.refresh"
+                ):
+                    r.start(("test.local", 50001, 50002, "X6100"))
+                r.last_ping = r.ready_at = time.monotonic()
+                r.receive("role operate 1 x6x00zero")
+                r.receive("ctl browser x6x00zero 1")
+                self.panel_update(app=mode, freq=dial, atu=0, pwr=10)
+                self.update(proto=r.proto, slot=r.spec.period * 1000, tx=1)
+                r.receive("m -95")
+                self.tick()
+                self.assertTrue(r.tuning)
+                self.tick()
+                self.ws.send.assert_called_once_with("ft8 stop")
+                self.update(tx=0)
+                r.atu.after = 0
+                self.tick()
+                self.tick()
+                self.panel_update(atu=1)
+                self.tick()
+                self.assertFalse(r.action("cq", dial=dial))
+                self.assertFalse(r.tune(dial))
+                r.receive("tx 1")
+                self.tick()
+                self.panel_update(tx=1)
+                self.tick()
+                self.panel_update(tx=0)
+                self.tick()
+                self.tick()
+                self.assertFalse(r.tuning)
+                self.assertNotIn("tx_fault", r.radio_state)
+                self.assertEqual(
+                    [c.args[0] for c in self.ws.send.call_args_list],
+                    ["ft8 stop", "set atu 1", "key ATU 1", "key ATU 0"],
+                )
+
+    def test_atu_only_on_final_band(self):
+        self.panel_update(atu=1)
+        self.assertTrue(self.rx.tune(7074000))
+        self.tick()
+        self.assertFalse(self.rx.tuning)
+        self.assertTrue(self.rx.tune(14074000))
+        self.tick()
+        for hz in (10136000, 14074000):
+            self.panel_update(freq=hz)
+            self.tick()
+            self.assertFalse(self.rx.tuning)
+            self.rx.band_pause = 0
+            self.tick()
+        self.assertTrue(self.rx.tuning)
+        self.rx.atu.after = 0
+        self.tick()
+        self.ws.send.assert_called_with("key ATU 1")
+        self.rx.atu.after = 0
+        self.tick()
+        self.ws.send.assert_called_with("key ATU 0")
+        self.rx.atu.deadline = 0
+        self.tick()
+        self.tick()
+        self.assertIn("tx_fault", self.rx.radio_state)
+        self.assertEqual(self.ws.send.call_count, 6)
+
+    def test_manual_atu_and_stop_before_press(self):
+        self.panel_update(atu=1)
+        self.assertTrue(self.rx.action("tuner", dial=7074000))
+        self.rx.stop_tx()
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.assertFalse(self.rx.tuning)
+        self.assertTrue(self.rx.action("tuner", dial=7074000))
+        self.rx.atu.after = 0
+        self.tick()
+        self.rx.receive("ctl none - 0")
+        self.tick()
+        self.ws.send.assert_called_with("key ATU 0")
+        self.assertIn("tx_fault", self.rx.radio_state)
+
+    def test_atu_requires_idle_fresh_authorized_radio(self):
+        self.panel_update(atu=1, tx=1)
+        self.assertFalse(self.rx.action("tuner", dial=7074000))
+        self.panel_update(tx=0)
+        self.rx.receive("role operate 0 x6x00zero")
+        self.assertFalse(self.rx.action("tuner", dial=7074000))
+        self.rx.receive("role operate 1 x6x00zero")
+        self.assertTrue(self.rx.action("tuner", dial=7074000))
+        self.rx.meter = 0
+        self.rx.atu.after = 0
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.assertFalse(self.rx.tuning)
+
+    def test_atu_not_replayed_after_link_loss(self):
+        self.rx.atu_startup = True
+        self.rx.session = Mock(side_effect=[TimeoutError(), None])
+        with patch.object(self.rx.stop, "wait", return_value=False):
+            self.rx.run("test.local", 50002)
+        self.assertFalse(self.rx.atu_startup)
+
+    def test_band_step_disarm_and_confirm(self):
+        self.update(tx=1)
+        self.assertTrue(self.rx.tune(14074000))
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 stop")
+        self.update(tx=0)
+        self.tick()
+        self.tick()
+        self.assertFalse(self.rx.ready)
+        self.assertEqual(
+            [c.args[0] for c in self.ws.send.call_args_list],
+            ["ft8 stop", "key BAND_UP 1", "key BAND_UP 0"],
+        )
+        for hz in (10136000, 14074000):
+            self.rx.receive("state " + json.dumps(dict(self.panel, freq=hz)))
+            self.tick()
+            self.rx.band_pause = 0
+            self.tick()
+        self.assertIsNone(self.rx.target)
+        self.assertTrue(self.rx.ready)
+        self.assertEqual(self.ws.send.call_count, 5)
+        self.assertTrue(self.rx.tune(7074000))
+        self.tick()
+        self.ws.send.assert_called_with("key BAND_DOWN 0")
+
+    def test_missing_band_ack_does_not_repeat(self):
+        self.assertTrue(self.rx.tune(14074000))
+        self.tick()
+        self.rx.waiting = ("band", 7074000, 0)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.ws.send.call_count, 2)
+        self.assertIsNone(self.rx.target)
+        self.assertIn("confirm band", self.rx.status)
+
+    def test_idle_disconnect_retries_with_fresh_state(self):
+        self.row()
+        self.rx.tune(14074000)
+        self.rx.session = Mock(side_effect=[TimeoutError(), None])
+        with patch.object(self.rx.stop, "wait", return_value=False):
+            self.rx.run("test.local", 50002)
+        self.assertEqual(self.rx.session.call_count, 2)
+        self.assertFalse(self.rx.rows)
+        self.assertIsNone(self.rx.target)
+        self.assertFalse(self.rx.control)
+
+    def test_no_retry_after_armed_disconnect(self):
+        self.auto_start()
+        self.rx.session = Mock(side_effect=TimeoutError())
+        self.rx.run("test.local", 50002)
+        self.rx.session.assert_called_once()
+        self.assertIn("tx_fault", self.rx.radio_state)
+        self.assertFalse(self.rx.auto_active)
+
     def test_private_pairing(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(
             os.environ, XDG_CONFIG_HOME=d

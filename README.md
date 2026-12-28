@@ -25,10 +25,23 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
    0.9 seconds to smooth network delays. CW uses the radio's decoded text
    when available and has a local tone decoder.
 5. Cardputer Radio uses Enter to connect, Z/C to tune, B for bands, M for
-   sideband, Fn+F/X for zoom, Fn+S/D for volume and Fn+A for mute.
+   sideband and Fn+F/X for zoom. In paired Radio, CW, FT8 and FT4,
+   Fn+S/D change the radio speaker volume by one step. Fn+A mutes or
+   restores its previous level within the session. Without Remote control,
+   Radio/CW shortcuts adjust local playback instead.
 
 ## FT8 and FT4 contacts (experimental)
 
+- **Opening FT8 or FT4 and changing digital bands can transmit RF.**
+  Connect a suitable antenna or load and verify the band before opening.
+  The internal ATU runs once on entry and after a confirmed band change.
+  Idle reconnects and intermediate presets do not trigger tuning.
+  On desktop use **Tune antenna (RF)** or **Tune ATU (RF)** for another
+  cycle. On Cardputer use Tab → Tune antenna (RF) in digital modes or
+  T in paired Radio/CW. Radio/CW band changes do not trigger tuning.
+  Remote needs TX permission. The radio controls the tuning carrier power.
+  Stop can cancel a pending press. Once tuning starts, monitor the radio
+  directly. A return to receive does not confirm a match. Check SWR.
 - Opening a digital session can open the onboard app, request control and
   switch its protocol or band. Keep the radio's clock synchronized. The
   radio runs the decoder, sequences contacts, generates tones and logs

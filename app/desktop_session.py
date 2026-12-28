@@ -339,7 +339,8 @@ class Sessions:
         if getattr(self.rx, "native", False) is True:
             if self.rx.active:
                 raise ValueError("Stop TX before changing bands")
-            self.rx.tune(hz)
+            if self.rx.tune(hz) is False:
+                raise ValueError("Wait for Remote control and RX")
             return
         self.stop_tx()
         self.decoder.activate(False, clear=True)
