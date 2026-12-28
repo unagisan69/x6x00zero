@@ -1121,6 +1121,14 @@ class DesktopApp(DesktopLog):
         self.audio_save = None
         self.app["save"](self.app["load"](), int(self.volume.get()), self.muted.get())
 
+    def pair_remote(self):
+        from native_remote import desktop_pair
+        if self.sessions.mode or self.sessions.switching:
+            raise ValueError("Disconnect before pairing")
+        host, _, port, _ = self.app["connection"](self.app["load"]())
+        if desktop_pair(host, port, self.root):
+            self.notify("Paired with " + host)
+
     def build_ft8(self):
         tk, ttk = self.tk, self.ttk
         self.digital_panel = frame = ttk.Frame(self.workspace)
@@ -1154,10 +1162,12 @@ class DesktopApp(DesktopLog):
         )
         self.ft8_info = self.label(
             frame,
-            "Connect to receive OpenX6X00 audio in DIGU mode.",
+            "Pair Remote in Settings · Radio. The radio controls digital timing and repeats.",
             style="Muted.TLabel",
         )
         self.ft8_info.pack(fill="x", pady=(0, 8))
+        self.native_strip = tk.Label(frame, borderwidth=0, highlightthickness=0)
+        self.native_strip.pack(fill="x")
         self.decode_tree = self.table(
             frame,
             ("utc", "hz", "message", "snr", "country"),
@@ -1397,6 +1407,7 @@ class DesktopApp(DesktopLog):
         self.use_profile_button.pack(side="left", padx=8)
         self.delete_profile_button = self.button(buttons, "Delete", self.delete_profile)
         self.delete_profile_button.pack(side="left")
+        self.button(buttons, "Pair Remote", self.pair_remote).pack(side="left", padx=8)
         self.label(
             radio,
             "Connection changes require disconnecting. Viewing this tab never interrupts a session.",
@@ -1409,9 +1420,7 @@ class DesktopApp(DesktopLog):
             ("Call sign", "callsign"),
             ("Maidenhead grid", "grid"),
             ("Power limit (1–10 W)", "tx_power_w"),
-            ("TX level (10–80%)", "tx_level"),
             ("TX frequency (Hz or Auto)", "tx_hz"),
-            ("CQ period", "cq_period"),
         )
         for row, (label, key) in enumerate(fields):
             self.label(station, label, style="Muted.TLabel").grid(
@@ -1445,7 +1454,7 @@ class DesktopApp(DesktopLog):
         )
         self.label(
             station,
-            "Station identity is used for maps, log entries and highlighting decodes.",
+            "Local identity is for maps and logs. Set the transmitting callsign, grid, power and retries on the radio. Auto keeps its TX offset.",
             style="Muted.TLabel",
             wraplength=780,
         ).grid(row=9, column=0, columnspan=3, sticky="w")
@@ -1925,6 +1934,9 @@ class DesktopApp(DesktopLog):
         if not hasattr(self, "cw_history"):
             self.cw_history = Scrollback(columns=120, rows=5)
         state = self.sessions.cw.snapshot()
+        panel = self.sessions.rx.radio_state
+        if panel.get("remote_cw") and panel.get("mode") in (3,7):
+            state.update(text=panel["remote_cw"], status="Radio CW", offset=0)
         self.cw_history.update(
             state.get("text", ""),
             (id(self.sessions.cw), state.get("revision")),
@@ -1969,6 +1981,14 @@ class DesktopApp(DesktopLog):
         s = self.sessions
         if not s.decoder:
             return
+        if getattr(s.rx, "native", False) is True and hasattr(self, "native_strip"):
+            from PIL import ImageTk
+            image = s.rx.strip(max(320, self.native_strip.winfo_width()), 66)
+            if image:
+                self.native_strip.image = ImageTk.PhotoImage(image)
+                self.native_strip.configure(image=self.native_strip.image)
+            else:
+                self.native_strip.configure(image="")
         messages = s.history.messages
         key = tuple((m.key, m.snr) for m in messages)
         if key != self.last_decodes:
@@ -2136,7 +2156,7 @@ class DesktopApp(DesktopLog):
                         else s.mode.upper()
                     )
                     + " · "
-                    + rx.status
+                    + (rx.radio_state.get("remote_error") or ("Exit " + rx.radio_state["remote_app"] + " on radio" if rx.radio_state.get("remote_app") else rx.status))
                 )
             else:
                 label = "No radio session · " + self.store.active()["name"]
@@ -2205,7 +2225,7 @@ class DesktopApp(DesktopLog):
             if recovering and not fault:
                 self.notice.configure(text=s.station.status, foreground="#e6c273")
             elif fault:
-                self.notice.configure(text="TX stopped · " + str(fault), foreground=RED)
+                self.notice.configure(text="Check radio · " + str(fault), foreground=RED)
             elif s.error:
                 self.notice.configure(text=s.error, foreground=RED)
             elif time.monotonic() > self.toast_until:

@@ -241,6 +241,7 @@ class SettingsScreens:
                         "Edit connection",
                         "Clone radio",
                         "Delete radio",
+                        "Pair Remote",
                         "Back",
                     ],
                     radio["connection"]["Radio"],
@@ -251,6 +252,16 @@ class SettingsScreens:
                     self.edit_radio(radio["id"])
                 elif action == 2:
                     self.edit_radio(self.store.add(radio["id"]))
+                elif action == 4:
+                    from native_remote import pair
+                    c = radio["connection"]
+                    try:
+                        if pair(c["Host"], int(c["Remote port"]), lambda: self.input(
+                            "Code on radio", secret=True, numeric=True, limit=6
+                        )):
+                            self.message("Paired", "Remote session saved")
+                    except Exception as exc:
+                        self.message("Pairing failed", str(exc) if isinstance(exc, ValueError) else "Check Remote and Wi-Fi")
                 elif action == 3:
                     confirm = self.select(
                         "Delete profile?", ["Keep radio", "Delete radio"], radio["name"]

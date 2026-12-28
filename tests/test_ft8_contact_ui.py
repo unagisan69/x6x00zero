@@ -402,6 +402,17 @@ class SelectedMenus(unittest.TestCase):
             def close(self):
                 pass
 
+        receiver.snapshot = Decoder().snapshot
+        receiver.activate = Decoder().activate
+        receiver.action = Controller().action
+        receiver.active = Controller.active
+        receiver.close = Controller().close
+        receiver.clock_status = Controller.clock_status
+        receiver.qso_revision = 0
+        receiver.native = True
+        receiver.ready = initial in (7074000, 7047500, 14074000)
+        receiver.target = None
+
         def map_frame(*args, **kwargs):
             actions.append((("map_visible", Controller.active, kwargs.get("tx")), {}))
             return Image.new("RGB", (320, 170))
@@ -438,7 +449,7 @@ class SelectedMenus(unittest.TestCase):
             ), patch("ft8.Decoder", Decoder), patch("ft8log.Logbook", Book), patch(
                 "ft8log.load_settings", return_value=SETTINGS
             ), patch(
-                "ft8station.Station", Controller
+                "native_remote.RemoteDigital", return_value=receiver
             ), patch("propagation.Reports") as reports, patch(
                 "map_view.compact_frame", side_effect=map_frame
             ):

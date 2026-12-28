@@ -128,6 +128,17 @@ class DigitalTests(unittest.TestCase):
         self.assertIn("PTT dropped", self.tx.fault)
         self.assertFalse(self.job.success)
 
+    def test_key_up_alc_trip_precedes_first_tone(self):
+        self.setup_radio()
+        self.begin()
+        self.tx.remote("t 0.2 1.00 8.5", 0.1)
+        self.ws.send.assert_called_with("trx:0,false;")
+        self.assertTrue(self.job.done.is_set())
+        self.assertFalse(self.job.started.is_set())
+        self.assertIn("before audio", self.job.error)
+        self.assertIn("ALC 8.5", self.job.error)
+        self.ws.send_binary.assert_not_called()
+
     def test_abort(self):
         for fault in (
             "t 4 2.5 0",

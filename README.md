@@ -9,48 +9,51 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
 
 ## Connect
 
-1. Use a trusted local network. Enable TCI on the radio for audio and tuning
-   and Remote for the spectrum. These WebSockets are unencrypted. Do not
-   expose them to the public internet.
-2. In Settings select X6100 or X6200. Set Host to the radio's name or IPv4
-   address. Defaults are x6100.local, TCI control port 50001 and Remote port
-   50002. Use the IP address if mDNS does not work. The firmware identifies
-   itself as OpenX6X00, so the model label follows the selected profile.
-3. Connect in Radio. On Cardputer use Enter to start or stop, Z/C to tune,
-   B for bands, M for sideband, S for settings, Fn+F/X for zoom, Fn+S/D
-   for volume, Fn+A for mute and Tab for help. The radio must allow TCI
-   control for tuning. View-only sessions follow the radio's controls.
-4. CW can change the radio mode and frequency. FT8 and FT4 use DIGU and
-   designated band frequencies. Choose the band when prompted. Keep the
-   device clock synchronized. Digital reception is silent. Tab opens the
-   menu for maps, display settings and manual contacts.
+1. Enable Browser Remote on OpenX6X00. Use a trusted private network.
+   Commands, pairing tokens and frames travel over unencrypted WebSockets.
+   Enable TCI for listening in Radio and CW. FT8 and FT4 use Remote alone.
+2. Choose the X6100 or X6200 profile in Settings and save the host and ports.
+   Defaults are x6100.local, TCI 50001 and Remote 50002.
+3. On Cardputer open Settings, select the radio and choose **Pair Remote**.
+   On desktop disconnect and use Settings → Radio → **Pair Remote** with
+   the active profile. Enter the six digits from the radio locally. Pair
+   each device and hostname separately. To revoke access use the radio's
+   browser sessions list. Keep remote-*.token in the app config private.
+4. Open Radio for speaker playback, tuning and spectrum. Paired sessions can
+   take control of the radio. Close the onboard digital app for normal tuning.
+   Unpaired Radio retains legacy TCI tuning. Speaker audio buffers about
+   0.9 seconds to smooth network delays. CW uses the radio's decoded text
+   when available and has a local tone decoder.
+5. Cardputer Radio uses Enter to connect, Z/C to tune, B for bands, M for
+   sideband, Fn+F/X for zoom, Fn+S/D for volume and Fn+A for mute.
 
 ## FT8 and FT4 contacts (experimental)
 
-- Use only frequencies, power and modes authorized for your station. Verify
-  the antenna or load, matching, power supply and duty cycle. Disable split,
-  RIT and other transmitters. Close the radio's digital apps and unlock the dial.
-  Enable TCI and Remote panel access. Keep the radio within reach.
-- Enter your callsign, grid, TX level and power in Settings → Station
-  (Cardputer digital menu → Settings). Check saved power before each session,
-  including upgrades. New profiles start at 1 W. The maximum is the lower
-  of 10 W and the radio's limit. Starting a call can change the radio's
-  power setting, which persists. The measured output can overshoot before
-  software can react. Choose a clear audio offset. Auto uses 1500 Hz for
-  CQ and follows a selected signal for replies.
-- Choose the band, then **Call CQ** or highlight a decode and choose
-  **Call selected**. On Cardputer press Tab to see these commands.
-  These actions can transmit repeatedly and sequence a contact. Monitor
-  the exchange. Use **Stop TX** or Cardputer **Space** to cancel.
-  With **Ask before TX** enabled, the radio may refuse the first request
-  and display a prompt for 20 seconds. Verify the client name and IP,
-  then select **Allow once** for this connection. Stay connected, wait
-  for RX, clear the warning and start the call again. A timeout means
-  the connection was denied. Reconnect before requesting permission again. No voice PTT, CW keying or tuner control.
-- TX requires a verified clock, DIGU, power readback, live Remote meters
-  and TCI audio pacing. Lost telemetry, excess power or SWR above 2 stops
-  the exchange. Check the radio after any interruption. X6200 hardware
-  remains unverified. Both modes have simulated audio round-trip tests.
+- Opening a digital session can open the onboard app, request control and
+  switch its protocol or band. Keep the radio's clock synchronized. The
+  radio runs the decoder, sequences contacts, generates tones and logs
+  contacts. This app displays radio decodes and its audio waterfall.
+  Cardputer uses W to toggle the waterfall and Tab for the menu.
+- Set your licensed call, grid, power, retries, Auto and Hold **on the radio**.
+  Verify dial, antenna, TX offset, band permissions, time and station identity.
+  Local callsign and grid are for maps and logs. The saved app power limit
+  blocks starts above that setting (default 1 W). Auto offset leaves the
+  radio's offset unchanged. An explicit offset changes the radio setting.
+- **Call CQ** and **Call selected** start the radio's own exchange. The
+  firmware may repeat automatically, including after a disconnect. Supervise
+  the radio. Use Space on Cardputer or Ctrl+Space on desktop to request Stop.
+  Verify TX and CQ are off on the radio and press Stop there if needed.
+  An early end, excess power, SWR over 2 or stale meters triggers a stop
+  request during an app-initiated exchange. Network commands can be delayed.
+  Never rely on the frontend as the only stop control.
+- Cardputer and desktop use the radio's live row IDs for replies. Replayed
+  history during initial connection is ignored. The app displays the radio's
+  log confirmation. Use Record QSO for a separate local record.
+- An X6100 running OpenX6X00 v0.3.14 completed a single 5 W FT8 CQ on
+  40 m and returned to RX. Its audio watchdog had interrupted an earlier
+  attempt. After a restart, pair again if Remote rejects the saved session
+  and check for live decodes before transmitting. Independent reception,
+  a full contact, FT4 TX and X6200 hardware remain unverified.
 
 Map uses PSK Reporter and local decodes. Online reports, updates and optional
 QRZ/Wavelog sync need internet access. Log supports manual entry, ADIF import

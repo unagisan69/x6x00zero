@@ -193,6 +193,8 @@ class Decoder:
         self.lock = threading.Lock()
         self.jobs = queue.Queue(maxsize=1)
         self.capture_jobs = queue.Queue(maxsize=48)
+        self.delayed = bytearray()
+        self.delay_since = None
         self.capture_dropped = 0
         self.closed = threading.Event()
         self.generation = 0
@@ -220,6 +222,8 @@ class Decoder:
             self.generation += 1
             self.active = active
             self.anchor = self.slot = None
+            self.delayed.clear()
+            self.delay_since = None
             self.parts = []
             self.early_sent = False
             self.progress = 0
@@ -265,16 +269,38 @@ class Decoder:
                 return
             if reset:
                 self.anchor = None
+                self.delayed.clear()
+                self.delay_since = None
                 self.status = "RX capture overrun; resynchronizing"
             if not self.active or not len(samples):
                 return
-            duration = len(samples) / self.rate
-            if (
-                self.anchor is None
-                or abs(now - (self.anchor + (self.count + len(samples)) / self.rate))
-                > 0.5
-            ):
-                self.anchor = now - duration
+            # TCP may deliver a whole backlog after a stall. Hold late PCM
+            # briefly until the sample count proves it caught up. Never fill
+            # a missing interval with invented samples or decode across a gap.
+            if self.anchor is not None:
+                end = (
+                    self.anchor
+                    + (self.count + len(self.delayed) // 2 + len(samples)) / self.rate
+                )
+                lag = now - end
+                if self.delay_since is not None or abs(lag) > 0.5:
+                    if self.delay_since is None:
+                        self.delay_since = now
+                    if (
+                        0.10 < lag <= 1.5
+                        and 0 <= now - self.delay_since < 0.20
+                        and len(self.delayed) + len(pcm) <= self.rate * 4
+                    ):
+                        self.delayed.extend(pcm)
+                        return
+                    if abs(lag) <= 0.10 and self.delayed:
+                        samples = np.frombuffer(bytes(self.delayed) + pcm, dtype="<i2")
+                    else:
+                        self.anchor = None
+                    self.delayed.clear()
+                    self.delay_since = None
+            if self.anchor is None:
+                self.anchor = now - len(samples) / self.rate
                 self.count = 0
                 self.slot = None
                 self.parts = []

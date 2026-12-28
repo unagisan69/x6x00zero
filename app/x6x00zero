@@ -799,6 +799,8 @@ def ui(lcd, keyboard, cw_workspace=False):
             cw_decoder.configure(cw_active, (rx.session_revision, rx.frequency, mode), tone=cw_tone)
             cw_state = cw_decoder.snapshot() if cw_enabled else None
             if cw_state is not None:
+                if rx.radio_state.get("remote_cw") and mode in (3,7):
+                    cw_state.update(text=rx.radio_state["remote_cw"], status="Radio CW", offset=0)
                 revision=cw_state.get("revision",(rx.session_revision,rx.frequency,mode,cw_enabled,cw_tone))
                 cw_history.update(cw_state.get("text",""),revision,cw_state.get("offset",0))
                 cw_state.update(cw_history.view())
@@ -822,7 +824,8 @@ def ui(lcd, keyboard, cw_workspace=False):
                     else:
                         scope = None
             display.cw_workspace = cw_workspace
-            state = (tuple(values), None, False, rx.status, 0 if rx.muted else rx.volume, busy,
+            radio_status = rx.radio_state.get("remote_error") or ("Exit " + rx.radio_state["remote_app"] + " on radio" if rx.radio_state.get("remote_app") else rx.status)
+            state = (tuple(values), None, False, radio_status, 0 if rx.muted else rx.volume, busy,
                      rx.displayed_frequency() if busy else None, scope, band, now < volume_until,
                      {**rx.radio_state, "radio_voice_status": rx.voice.status if rx.voice.status != "Hold P to talk" else None,
                       "radio_voice_level": rx.voice.level, "cw_active": rx.radio_state.get("cw_active"), "tx_fault": rx.radio_state.get("tx_fault"), "cw_status": rx.radio_state.get("cw_status")}, help_open, radio_menu, rx.step, cw_state, cw_enabled, cw_tone, zoom)
@@ -1334,7 +1337,7 @@ def qso_popup(display, image, qso):
 def ft8_ui(lcd, keyboard, mode="FT8"):
     from digital import protocol
     spec = protocol(mode)
-    from ft8 import Decoder, History
+    from ft8 import History
     BANDS = spec.bands
     from ft8log import (
         Logbook,
@@ -1343,7 +1346,6 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
         validate_station,
         test_service,
     )
-    from ft8station import Station
     from ft8qso import contact_draft, finalize_contact
 
     display = Display(lcd)
@@ -1354,24 +1356,15 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
         values = load()
         if not values[0]:
             return
-    rx = Receiver()
-    decoder = Decoder(rate=RATE, **({"mode": "FT4"} if mode == "FT4" else {}))
+    from native_remote import RemoteDigital
     logbook = Logbook()
-    rx.audio_observer = decoder.feed
-    rx.play_audio = False
-    rx.tx_enabled = True
-    station = Station(rx, decoder, logbook)
+    rx = decoder = station = RemoteDigital(mode, logbook)
     settings = {**load_settings(), "digital_mode": spec.name}
     history = History()
     dial = None
     band = None
     band_required = False
-    first_entry = True
-    session_revision = getattr(rx, "session_revision", 0)
     configured = ready = False
-    pending_autotune = False
-    previous = None
-    radio_adjusted = False
     panel = None
     choice = 0
     editing = False
@@ -1387,6 +1380,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
     saved_qso = None
     manual_form = None
     manual_meta = None
+    show_waterfall = False
     map_reports = map_state = None
     map_info = False
     map_rows = []
@@ -1411,9 +1405,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
             ("Sync Log", "sync_log"),
             ("Show all decodes", "show_all_decodes"),
             ("Power W (1-10)", "tx_power_w"),
-            ("TX level %", "tx_level"),
             ("TX Hz / Auto", "tx_hz"),
-            ("CQ period", "cq_period"),
         ],
         "wavelog": [
             ("API URL", "wavelog_url"),
@@ -1438,21 +1430,6 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
 
     def stop_tx():
         station.action("stop")
-
-    def restore_radio():
-        if (
-            previous
-            and radio_adjusted
-            and rx.busy()
-            and not rx.stop.is_set()
-            and not rx.radio_state.get("ptt", False)
-            and not rx.radio_state.get("ptt_pending", False)
-        ):
-            rx.tune(previous[0])
-            rx.command("restore_mode", previous[1])
-            if previous[2] is not None and previous[2] != rx.radio_state.get("nr"):
-                rx.command("nr")
-            time.sleep(0.25)
 
     def show_panel(name):
         nonlocal panel, choice, editing, held
@@ -1513,57 +1490,19 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                 for name, hz in BANDS
                 if any(low <= hz <= high for _, low, high in profile["bands"])
             ]
-            revision = getattr(rx, "session_revision", 0)
-            if configured and revision != session_revision:
-                from telemetry_recovery import telemetry_fault
-                if not ((getattr(station,"recovering",False) is True or getattr(getattr(station,"sequence",None),"enabled",False)) and (
-                    not rx.radio_state.get("tx_fault") or telemetry_fault(rx.radio_state.get("tx_fault")))):
-                    stop_tx()
-                decoder.activate(False, clear=True)
-                ready = configured = False
-                pending_autotune = False
-                dial = None
-                band = None
-                band_required = False
-                history = History()
-            session_revision = revision
-            if (
-                rx.frequency is not None
-                and "mode" in rx.radio_state
-                and (not profile["nr"] or "nr" in rx.radio_state)
-                and not configured and not band_required
-            ):
-                if previous is None:
-                    previous = (rx.frequency, rx.radio_state.get("modulation", rx.radio_state["mode"]), rx.radio_state.get("nr"))
-                if any(hz == rx.frequency for _, hz in bands):
+            ready = rx.ready and rx.busy()
+            if rx.frequency is not None and not rx.target:
+                if rx.frequency in dict(bands).values():
                     dial = rx.frequency
-                    radio_adjusted = True
-                    rx.command("ft8_receive") if profile.get("ft8_data_mode") else rx.command("mode", 1)
-                    if rx.radio_state.get("nr"):
-                        rx.command("nr")
+                    if band_required:
+                        band = None
+                    band_required = False
                     configured = True
-                    pending_autotune = first_entry
-                    first_entry = False
-                elif bands:
+                elif bands and not band_required:
+                    configured = False
                     band_required = True
                     panel = None
                     band = min(range(len(bands)), key=lambda i: abs(bands[i][1]-rx.frequency))
-            receiving = (
-                configured
-                and rx.busy()
-                and rx.frequency == dial
-                and rx.radio_state.get("mode") == 1
-                and (not profile.get("ft8_data_mode") or (rx.radio_state.get("data_mode") == profile["ft8_data_mode"] and all(rx.radio_state.get(name) == 0 for name in profile.get("tx_controls", {}))))
-                and not rx.radio_state.get("ptt", False)
-            )
-            # Do not reset the decoder at each TX/RX transition: audio gap recovery
-            # discards partial periods automatically, preserving decoded history.
-            if not ready and receiving:
-                decoder.activate()
-                ready = True
-            if ready and not rx.busy():
-                decoder.activate(False)
-                ready = False
             messages, status, progress = decoder.snapshot()
             if map_reports is not None:
                 map_reports.add_decodes(messages, dial, mode)
@@ -1604,7 +1543,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     tx_label = (mode + " TX") if rx.radio_state.get("ptt") else (mode + " armed" if station.active else "")
                     image = compact_frame(display,map_state,map_rows,map_reports.status,tx=tx_label,info=map_info)
                     if rx.radio_state.get("tx_fault") and not getattr(station, "recovering", False):
-                        image = notice_popup(display,image,"TX stopped",str(rx.radio_state["tx_fault"]),warning=True)
+                        image = notice_popup(display,image,"Check radio",str(rx.radio_state["tx_fault"]),warning=True)
                 elif panel is not None:
                     title = {
                         "menu": mode + " Menu",
@@ -1645,7 +1584,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                             "↑: previous decode" if runtime_target()=="desktop" else "F / Fn+F: previous decode",
                             "↓: next decode" if runtime_target()=="desktop" else "X / Fn+X: next decode",
                             "Gold rows: your callsign",
-                            "Tab for CQ/reply · Space stops TX",
+                            "W waterfall · Space stops TX",
                         ]
                     elif panel == "local":
                         items = [
@@ -1739,9 +1678,13 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                         dial_hz=dial,
                         mode=mode,
                         meters=rx.radio_state,
-                        power_set=int(settings["tx_power_w"]),
+                        power_set=int(rx.radio_state.get("power", settings["tx_power_w"])),
                         fault=rx.radio_state.get("tx_fault"),
                     )
+                if show_waterfall and panel is None and band is None and not rx.radio_state.get("tx_fault"):
+                    strip = rx.strip(320, 63)
+                    if strip:
+                        image.paste(strip, (0, 81))
                 if now < toast_until and not rx.radio_state.get("tx_fault"):
                     warning = any(word in toast.lower() for word in ("failed", "error", "lost", "not confirmed", "timed out", "unavailable", "blocked"))
                     image = notice_popup(display, image, "Attention" if warning else "x6x00zero", toast, warning=warning)
@@ -1763,11 +1706,14 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     continue
                 if pressed == 1 and key == 57 and not editing:
                     stop_tx()
-                    notify("Transmit stopped")
+                    notify("Stop requested · check RX")
+                    continue
+                if key == 17 and pressed == 1 and not editing and panel is None and hasattr(rx, "waterfall"):
+                    show_waterfall = not show_waterfall
                     continue
                 if key == 28 and pressed == 1 and rx.radio_state.get("tx_fault"):
                     station.action("clear_fault")
-                    notify("Checking radio RX to clear warning")
+                    notify("Check RX on radio")
                     continue
                 if key == 28 and pressed == 1 and now < toast_until and any(word in toast.lower() for word in ("failed", "error", "lost", "not confirmed", "timed out", "unavailable", "blocked")):
                     toast_until = 0
@@ -1782,7 +1728,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                         map_info=not map_info
                     elif key==57 and pressed==1:
                         stop_tx()
-                        notify("Transmit stopped")
+                        notify("Stop requested · check RX")
                     else:
                         compact_key(map_state,key,map_rows)
                     last_frame=0
@@ -1849,16 +1795,9 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                         dial = bands[band][1]
                         band_required = False
                         configured = True
-                        first_entry = False
-                        radio_adjusted = True
-                        decoder.activate(False, clear=True)
                         ready = False
                         history = History()
-                        pending_autotune = True
                         rx.tune(dial)
-                        rx.command("ft8_receive") if profile.get("ft8_data_mode") else rx.command("mode", 1)
-                        if rx.radio_state.get("nr"):
-                            rx.command("nr")
                         band = None
                     continue
                 if not configured:
@@ -2034,9 +1973,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
             if map_reports is not None:
                 cleanup.callback(map_reports.close)
             cleanup.callback(logbook.close)
-            cleanup.callback(decoder.close)
-            cleanup.callback(stop_receiver, rx, before_disconnect=restore_radio)
-            cleanup.callback(decoder.activate, False)
+            cleanup.callback(stop_receiver, rx)
             cleanup.callback(station.close)
 
 def main():

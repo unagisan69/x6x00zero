@@ -322,6 +322,14 @@ class UserInterface(unittest.TestCase):
             def close(self):
                 pass
 
+        receiver.snapshot = Decoder().snapshot
+        receiver.activate = Decoder().activate
+        receiver.action = Station().action
+        receiver.active = False
+        receiver.clock_status = Station.clock_status
+        receiver.close = Station().close
+        receiver.ready = True
+        receiver.target = None
         events = []
 
         def key(code, value=1):
@@ -359,7 +367,7 @@ class UserInterface(unittest.TestCase):
             ), patch(
                 "ft8log.load_settings", return_value=SETTINGS
             ), patch(
-                "ft8station.Station", Station
+                "native_remote.RemoteDigital", return_value=receiver
             ):
                 module["ft8_ui"](-1, read)
         finally:

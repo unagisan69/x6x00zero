@@ -128,7 +128,7 @@ def request(url, data, form=False):
                 "application/x-www-form-urlencoded" if form else "application/json"
             ),
             "Accept": "application/json",
-            "User-Agent": "x6x00zero/0.2.1",
+            "User-Agent": "x6x00zero/0.3.0",
         },
     )
     with urllib.request.urlopen(req, timeout=10) as response:

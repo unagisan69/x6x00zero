@@ -18,6 +18,7 @@ class Sessions:
         self, app, book, *, receiver=None, cw=None, decoder=None, station=None
     ):
         self.app, self.book = app, book
+        self.native = receiver is None and decoder is None and station is None
         self.make_receiver = receiver or app["Receiver"]
         self.make_cw = cw or CWDecoder
         self.make_decoder = decoder or FT8Decoder
@@ -86,14 +87,18 @@ class Sessions:
             self._stop()
             if mode is None or self.closed:
                 return
-            rx = self.make_receiver()
+            if mode == "ft8" and self.native:
+                from native_remote import RemoteDigital
+                rx = self.station = self.decoder = RemoteDigital(self.digital_mode, self.book)
+            else:
+                rx = self.make_receiver()
             if mode == "radio":
                 rx.voice_enabled = True
                 cw = self.make_cw(rate=self.app["RATE"])
                 rx.audio_observer = cw.feed
                 rx.audio_gap_observer = cw.discontinuity
                 self.cw = cw
-            else:
+            elif not self.native:
                 rate = self.app["RATE"]
                 self.decoder = self.make_decoder(
                     rate=rate, **({"mode": "FT4"} if self.digital_mode == "FT4" else {})
@@ -191,6 +196,12 @@ class Sessions:
             )
             return
         profile = rx.radio_state.get("profile", DEFAULT_PROFILE)
+        if getattr(rx, "native", False) is True:
+            self.dial = rx.frequency
+            self.configured = self.ready = rx.ready
+            self.band_required = bool(rx.frequency and rx.frequency not in dict(self.bands()).values())
+            self.update_history(self.bands())
+            return
         if self.revision != rx.session_revision:
             from telemetry_recovery import telemetry_fault
 
@@ -270,6 +281,9 @@ class Sessions:
         if self.ready and not rx.busy():
             self.decoder.activate(False)
             self.ready = False
+        self.update_history(bands)
+
+    def update_history(self, bands):
         messages, _, _ = self.decoder.snapshot()
         settings = {**load_settings(), "digital_mode": self.digital_mode}
         band = next((name for name, hz in bands if hz == self.dial), "")
@@ -322,6 +336,11 @@ class Sessions:
             return
         if hz not in [value for _, value in self.bands()]:
             raise ValueError("Choose a supported " + self.digital_mode + " band")
+        if getattr(self.rx, "native", False) is True:
+            if self.rx.active:
+                raise ValueError("Stop TX before changing bands")
+            self.rx.tune(hz)
+            return
         self.stop_tx()
         self.decoder.activate(False, clear=True)
         self.dial = hz

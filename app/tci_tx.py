@@ -77,7 +77,14 @@ class DigitalTX:
                     self.state(field, val)
                     self.state(field + "_at", stamp)
                 if swr > 2 or watts > self.power or (self.model == "X6100" and alc > 3):
-                    self.fail(f"RF limit {watts:g} W, SWR {swr:g}, ALC {alc:g}")
+                    phase = (
+                        "before audio"
+                        if self.job and not self.job.started.is_set()
+                        else "after audio start"
+                    )
+                    self.fail(
+                        f"RF limit {phase}: {watts:g} W, SWR {swr:g}, ALC {alc:g}"
+                    )
                 elif watts > 0 and swr >= 1 and self.job.started.is_set():
                     self.rf = stamp
             elif name == "offline":

@@ -1,5 +1,6 @@
 """OpenX6X00 LAN transport. TCI and Remote use independent WebSockets."""
 
+from collections import deque
 import contextlib
 import select
 import socket
@@ -107,6 +108,73 @@ def pcm(frame, previous=None):
     return samples.tobytes()
 
 
+class Playout:
+    """Pace speaker/CW audio from a bounded reserve, independent of TCI control."""
+
+    def __init__(self, play, gap):
+        self.play = play
+        self.gap = gap
+        self.queue = deque()
+        self.size = 0
+        self.due = None
+        self.underruns = 0
+        self.overruns = 0
+        self.lock = threading.RLock()
+        self.closed = threading.Event()
+        self.error = None
+
+    def start(self):
+        self.worker = threading.Thread(target=self.run, daemon=True, name="TCI playout")
+        self.worker.start()
+
+    def run(self):
+        try:
+            while not self.closed.is_set():
+                with self.lock:
+                    delay = self.pump(time.monotonic())
+                self.closed.wait(delay)
+        except Exception as error:
+            self.error = error
+
+    def close(self):
+        self.closed.set()
+        self.worker.join()
+
+    def reset(self):
+        with self.lock:
+            self.queue.clear()
+            self.size = 0
+            self.due = None
+            if self.gap:
+                self.gap()
+
+    def push(self, data, now):
+        with self.lock:
+            # A full queue indicates a stalled sink or a discontinuity. Never
+            # play arbitrarily old audio, especially after a frequency change.
+            if self.size + len(data) > RATE * 2 * 2:
+                self.overruns += 1
+                self.reset()
+            self.queue.append(data)
+            self.size += len(data)
+            if self.due is None and self.size >= RATE * 2 * 0.9:
+                self.due = now
+
+    def pump(self, now):
+        if self.due is None:
+            return 0.05
+        while now >= self.due:
+            if not self.queue:
+                self.underruns += 1
+                self.reset()
+                return 0.05
+            data = self.queue.popleft()
+            self.size -= len(data)
+            self.play(data)
+            self.due = max(now - 0.04, self.due) + len(data) / (2 * RATE)
+        return min(0.05, self.due - now)
+
+
 def spectrum(frame):
     if len(frame) < 16:
         return
@@ -128,6 +196,8 @@ def connect(host, port):
     # Explicit LAN socket keeps proxy settings and redirects out of radio sessions.
     sock = socket.create_connection((host, port), timeout=2)
     try:
+        # A supplied socket bypasses websocket-client's default TCP options.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return websocket.create_connection(
             f"ws://{host}:{port}/",
             socket=sock,
@@ -249,6 +319,9 @@ def listen(
     connect_deadline=None,
     take_tx=None,
 ):
+    from native_remote import token_path, radio_panel
+
+    paired = not take_tx and token_path(host, remote).is_file()
     session = Session(frequency, state)
     done = threading.Event()
     worker = None
@@ -259,7 +332,14 @@ def listen(
             tx = DigitalTX(ws, session, take_tx, model) if take_tx else None
             if tx:
                 stack.callback(tx.cancel, "Disconnected")
+            # Digital capture needs UTC sample times, and TX_CHRONO and
+            # telemetry must never pass through the speaker queue.
+            output = None if tx else Playout(play, on_audio_gap)
             streaming = False
+            paused = False
+            if output:
+                output.start()
+                stack.callback(output.close)
             previous = None
             last = time.monotonic()
             while not stop.is_set():
@@ -269,24 +349,41 @@ def listen(
                     and time.monotonic() >= connect_deadline
                 ) or time.monotonic() - last > 5:
                     raise ConnectionLost("TCI audio timed out")
-                if streaming:
+                if streaming and not paired:
                     target, actions = take_tune(), take_commands()
                     if tx:
                         for name, value in actions:
                             tx.command(name, value)
                         tx.tick()
+                        # Leave the socket clear for TX_CHRONO. OpenX6X00
+                        # audio_stop affects only this client's RX subscription.
                         if tx.key is not None:
+                            if not paused:
+                                ws.send("audio_stop:0;")
+                                paused = True
+                            last = time.monotonic()
+                        elif paused:
+                            ws.send("audio_start:0;")
+                            previous = None
+                            paused = False
                             last = time.monotonic()
                     if not tx or tx.key is None:
                         for command in session.controls(target, actions):
                             ws.send(command)
+                if output and output.error:
+                    raise RadioError(str(output.error)) from output.error
                 if not select.select([ws.sock], [], [], 0.05)[0]:
                     continue
                 msg = ws.recv()
                 if not msg:
                     raise ConnectionLost("TCI disconnected")
                 if isinstance(msg, str):
+                    old = session.hz, session.mode, session.tx
                     session.receive(msg)
+                    if streaming and old != (session.hz, session.mode, session.tx):
+                        previous = None
+                        if output:
+                            output.reset()
                     if tx:
                         tx.text(msg)
                     if session.ready and not streaming:
@@ -297,13 +394,26 @@ def listen(
                         ws.send(START)
                         streaming = True
                         worker = threading.Thread(
-                            target=panel,
+                            target=radio_panel if paired else panel,
                             args=(
-                                ws.sock.getpeername()[0],
-                                remote,
-                                done,
-                                scope,
-                                tx.events if tx else None,
+                                (
+                                    host,
+                                    remote,
+                                    done,
+                                    scope,
+                                    frequency,
+                                    state,
+                                    take_tune,
+                                    take_commands,
+                                )
+                                if paired
+                                else (
+                                    ws.sock.getpeername()[0],
+                                    remote,
+                                    done,
+                                    scope,
+                                    tx.events if tx else None,
+                                )
                             ),
                             daemon=True,
                         )
@@ -312,11 +422,16 @@ def listen(
                     if tx and len(msg) == 64:
                         tx.chrono(msg)
                         continue
+                    if paused:
+                        continue
                     audio = pcm(msg, previous)
                     if audio:
                         last = time.monotonic()
                         previous = struct.unpack_from("<h", audio, len(audio) - 2)[0]
-                        play(audio)
+                        if output:
+                            output.push(audio, last)
+                        else:
+                            play(audio)
     except LINK_ERRORS as exc:
         raise ConnectionLost("Check TCI host and port") from exc
     finally:
