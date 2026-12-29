@@ -9,6 +9,9 @@ import json
 import os
 import re
 import select
+import socket
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -19,11 +22,55 @@ from digital import protocol
 from ft8 import Message
 from models import PROFILES
 from radio import connect
+from websocket import WebSocketTimeoutException
 from runtime import config_directory
+
+
+def read_remote_frame(ws):
+    """Yield to safety checks while websocket-client buffers a partial frame."""
+    previous = ws.gettimeout()
+    try:
+        ws.settimeout(0.1)
+        try:
+            message = ws.recv()
+        except WebSocketTimeoutException:
+            return None
+        if not message:
+            raise ConnectionError("Remote closed")
+        return message
+    finally:
+        ws.settimeout(previous)
+
+
+def tcp_status(ws):
+    """Linux TCP_INFO, from the stable first 104 bytes of struct tcp_info."""
+    if not sys.platform.startswith("linux") or not hasattr(socket, "TCP_INFO"):
+        return {}
+    try:
+        raw = ws.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        if not isinstance(raw, bytes) or len(raw) < 104:
+            return {}
+        return {
+            name: struct.unpack_from("=I", raw, offset)[0]
+            for name, offset in (
+                ("unacked", 24),
+                ("lost", 32),
+                ("last_data_ms", 52),
+                ("last_ack_ms", 56),
+                ("rtt_us", 68),
+                ("total_retrans", 100),
+            )
+        }
+    except (AttributeError, OSError, TypeError):
+        return {}
 
 
 def save_auto_stop(data):
     """Keep disk I/O off the Remote worker while it requests Stop."""
+    save_diagnostic("last-auto-stop.json", data)
+
+
+def save_diagnostic(filename, data):
     temp = None
     try:
         folder = config_directory()
@@ -31,11 +78,15 @@ def save_auto_stop(data):
         with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as out:
             temp = out.name
             json.dump(data, out, allow_nan=False)
-        os.replace(temp, folder / "last-auto-stop.json")
+        os.replace(temp, folder / filename)
     except (OSError, ValueError, TypeError):
         if temp:
             with contextlib.suppress(OSError):
                 os.unlink(temp)
+
+
+def save_disconnect(data):
+    save_diagnostic("last-remote-disconnect.json", data)
 
 
 def token_path(host, port):
@@ -252,6 +303,10 @@ class RemoteDigital:
         self.spec = protocol(mode)
         self.book = book
         self.proto = int(mode == "FT8")
+        self.sync_since = None
+        self.sync_id = self.sync_at = None
+        self.monitor_only = False
+        self.stage = "connect"
         self.status = "Connecting Remote"
         self.panel = {}
         self.ft = {}
@@ -269,10 +324,14 @@ class RemoteDigital:
         self.owned = self.opened = False
         self.band_steps = 0
         self.band_pause = 0
-        self.claimed = self.offset_sent = False
+        self.claimed = False
         self.changes = 0
         self.tone_start = self.slot_due = self.last_rf = None
         self.last_ping = 0
+        self.last_frame = self.last_tick = None
+        self.loop_gap = 0
+        self.probe_at = self.probe_rtt = None
+        self.probe_id = 0
         self.ready_at = float("inf")
         self.target = None
         self.waiting = None
@@ -360,7 +419,7 @@ class RemoteDigital:
 
     def set_offset(self, fraction=None, step=0):
         with self.lock:
-            if not self.offset_ok():
+            if self.offset is not None or not self.offset_ok():
                 return False
             _, lo, hi, _ = self.waterfall[-1]
             hz = (
@@ -370,6 +429,8 @@ class RemoteDigital:
             )
             if max(200, lo) <= hz <= min(2800, hi):
                 self.offset = hz
+                self.offset_phase = None
+                self.offset_deadline = time.monotonic() + 3
                 return True
             return False
 
@@ -401,7 +462,8 @@ class RemoteDigital:
     @property
     def ready(self):
         return (
-            self.target is None
+            self.sync_since is None
+            and self.target is None
             and self.ft.get("open") == 1
             and self.ft.get("proto") == self.proto
             and self.ft.get("slot") == self.spec.period * 1000
@@ -467,9 +529,8 @@ class RemoteDigital:
                 self.rounds.hear(msg)
 
     def receive(self, msg):
-        import struct
-
         now = time.monotonic()
+        self.last_frame = now
         if isinstance(msg, bytes):
             if len(msg) >= 8 and msg[:2] == b"\xfd\xff":
                 _, n, lo, hi = struct.unpack_from("<4H", msg)
@@ -477,7 +538,9 @@ class RemoteDigital:
                     self.waterfall.append((now, lo, hi, msg[8:]))
             return
         k, _, value = msg.partition(" ")
-        if k == "role":
+        if k == "pong" and self.probe_at is not None and value == str(self.probe_id):
+            self.probe_rtt = now - self.probe_at
+        elif k == "role":
             role, tx, *_ = value.split()
             self.authorized = role in ("operate", "admin")
             self.may_tx = self.authorized and tx == "1"
@@ -515,6 +578,8 @@ class RemoteDigital:
             ):
                 raise ValueError("Invalid meter")
             self.meter = now
+            self.loop_gap = 0
+            self.probe_at = self.probe_rtt = None
             if k == "t":
                 if self.owned and self.tone_start is not None and numbers[0] > 0:
                     self.last_rf = now
@@ -661,7 +726,8 @@ class RemoteDigital:
     def tune(self, hz):
         with self.lock:
             if (
-                hz not in dict(self.spec.bands).values()
+                self.sync_since is not None
+                or hz not in dict(self.spec.bands).values()
                 or not self.control
                 or self.tuning
                 or self.sending
@@ -686,6 +752,24 @@ class RemoteDigital:
             self.activate(clear=True)
             return True
 
+    @property
+    def tx_block_reason(self):
+        if self.offset is not None:
+            return "Waiting for radio TX offset"
+        if self.monitor_only:
+            return "Monitor only · verify RX and clear warning"
+        if self.radio_state.get("tx_fault"):
+            return self.radio_state["tx_fault"]
+        if self.stop.is_set() or self.recovering or self.sync_since is not None:
+            return "Waiting for Remote connection"
+        if self.target:
+            return "Waiting for band change"
+        if self.atu:
+            return self.atu.status
+        if self.atu_startup:
+            return "Preparing ATU · TX controls paused"
+        return ""
+
     def action(self, name, value=None, dial=None):
         if name == "tuner":
             with self.lock:
@@ -693,8 +777,17 @@ class RemoteDigital:
         if name == "stop":
             return self.stop_tx()
         if name == "clear_fault":
-            if not self.active and not self.radio_state.get("ptt"):
-                self.radio_state.pop("tx_fault", None)
+            with self.lock:
+                if self.sync_since is not None:
+                    return False
+                if self.monitor_only:
+                    if not self.confirmed_rx():
+                        self.status = "Check radio · waiting for disarmed RX"
+                        return False
+                    self.monitor_only = False
+                    self.status = "Remote RX"
+                if not self.active and not self.radio_state.get("ptt"):
+                    self.radio_state.pop("tx_fault", None)
             return
         if name == "record_qso":
             from ft8qso import finalize_contact
@@ -708,11 +801,9 @@ class RemoteDigital:
         if name not in ("cq", "reply", "call_selected", "auto_cq"):
             return
         with self.lock:
-            if self.tuning or self.atu_startup:
-                self.status = "Wait for ATU or press Stop"
-                return False
-            if self.stop.is_set() or self.target or self.radio_state.get("tx_fault"):
-                self.status = "Check radio before TX"
+            blocked = self.tx_block_reason
+            if blocked:
+                self.status = blocked
                 return False
             manual = name == "reply"
             if manual:
@@ -765,17 +856,26 @@ class RemoteDigital:
             return True
 
     def queue_action(self, name, value, dial):
-        self.offset_sent = False
-        # Honor Hold for callers. Only fallback CQ hunting moves the marker.
-        hz = (
-            value.hz
-            if self.rounds
-            and value
-            and value.text.startswith("CQ ")
-            and self.ft.get("hold")
-            else None
-        )
-        self.pending = name, value, dial, hz, time.monotonic() + 3
+        # Let the radio apply Hold Freq to every reply, including fallback CQs.
+        self.pending = name, value, dial, time.monotonic() + 3
+
+    def confirm_offset(self, ws, now):
+        # Hold is a toggle. Never repeat it while waiting for a radio echo.
+        hold = self.ft.get("hold")
+        if (now >= self.offset_deadline or not self.offset_ok()
+                or hold not in (0, 1) or now - self.meter >= 2):
+            return self.fault("TX offset unconfirmed · check radio")
+        if not hold:
+            if self.offset_phase == "frequency":
+                return self.fault("Hold Freq lost · check radio")
+            if self.offset_phase is None:
+                ws.send("ft8 hold")
+                self.offset_phase = "hold"
+        elif self.ft.get("txf") == self.offset:
+            self.offset = None
+        elif self.offset_phase != "frequency":
+            ws.send(f"ft8 txfreq {self.offset}")
+            self.offset_phase = "frequency"
 
     def live_rows(self, now):
         return [
@@ -785,7 +885,7 @@ class RemoteDigital:
         ]
 
     def transmit(self, ws, now):
-        name, msg, dial, hz, deadline = self.pending
+        name, msg, dial, deadline = self.pending
         p, f = self.panel, self.ft
         if (
             not self.control
@@ -847,13 +947,6 @@ class RemoteDigital:
                 m is msg and age < (120 if self.rounds else 90) for m, age in live
             ):
                 return self.fault("Select a recent received row")
-        if hz is not None and not 200 <= hz <= 2800:
-            return self.fault("Invalid TX frequency")
-        if hz is not None and f.get("txf") != hz:
-            if not self.offset_sent:
-                ws.send(f"ft8 txfreq {hz}")
-                self.offset_sent = True
-            return
         cmd = "ft8 cq"
         if name != "cq":
             row_id = next(
@@ -920,13 +1013,21 @@ class RemoteDigital:
             return "Station callsign changed"
         return None
 
-    def stop_auto(self, reason, now):
+    def stop_auto(self, reason, now, ws=None):
         # Retain only the latest guard failure. No tokens, calls or messages.
         diagnostic = {
             "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "reason": reason,
             "mode": self.spec.name,
             "phase": self.rounds.phase,
+            "frame_age_s": (
+                round(now - self.last_frame, 3) if self.last_frame is not None else None
+            ),
+            "max_loop_gap_s": round(self.loop_gap, 3),
+            "probe_sent": self.probe_at is not None,
+            "probe_rtt_s": (
+                round(self.probe_rtt, 3) if self.probe_rtt is not None else None
+            ),
             "meter_age_s": (
                 round(now - self.meter, 2) if math.isfinite(self.meter) else None
             ),
@@ -938,17 +1039,64 @@ class RemoteDigital:
             "armed": self.ft.get("tx"),
             "sending": self.ft.get("sending"),
         }
+        if ws is not None:
+            diagnostic["tcp"] = tcp_status(ws)
         self.fault("Auto CQ stopped · " + reason)
         if self.host:
             threading.Thread(
                 target=save_auto_stop, args=(diagnostic,), daemon=True
             ).start()
 
+    def confirmed_rx(self):
+        return (
+            self.ready
+            and not self.recovering
+            and not self.stop.is_set()
+            and self.panel.get("tx") == self.panel.get("tune") == 0
+            and self.ft.get("tx") == self.ft.get("sending") == self.ft.get("cq") == 0
+            and not self.ft.get("next")
+            and not self.active
+            and not self.sending
+        )
+
     def tick(self, ws, now):
         p, f = self.panel, self.ft
-        if now - self.last_ping > 5:
+        if self.last_tick is not None:
+            self.loop_gap = max(self.loop_gap, now - self.last_tick)
+        self.last_tick = now
+        # One numbered Remote ping per meter gap. A pong proves the path
+        # is responding but can never refresh RF telemetry or extend TX.
+        if (
+            self.rounds
+            and self.stop_due is None
+            and not self.stop.is_set()
+            and self.probe_at is None
+            and 0.45 <= now - self.meter < 1.25
+        ):
+            self.probe_id += 1
+            self.probe_at = self.last_ping = now
+            ws.send(f"ping {self.probe_id}")
+        # Never put a heartbeat ahead of a pending Stop.
+        elif (
+            now - self.last_ping >= 5
+            and self.stop_due is None
+            and not self.stop.is_set()
+            and not (self.needs_rx_check() and now - self.meter >= 2)
+        ):
             ws.send("ping")
             self.last_ping = now
+        if self.monitor_only:
+            if self.recovering or now - self.meter >= 2:
+                self.status = "Monitor only · check radio"
+            elif self.sending:
+                self.status = "Radio transmitting · Stop on radio"
+            elif self.active or f.get("tx"):
+                self.status = "Radio armed · Stop on radio"
+            elif self.confirmed_rx():
+                self.status = "RX restored · Clear warning"
+            else:
+                self.status = "Monitor only · verify RX"
+            return
         volume_ok = self.control and self.authorized and now - self.meter < 2
         self.radio_state["panel_volume"] = self.volume if volume_ok else None
         self.volume.flush(ws, volume_ok)
@@ -983,10 +1131,6 @@ class RemoteDigital:
                 if failed and not self.radio_state.get("tx_fault"):
                     self.fault(result)
             return
-        if self.offset is not None:
-            if self.offset_ok():
-                ws.send(f"ft8 txfreq {self.offset}")
-            self.offset = None
         a = self.rounds
         if a:
             reason = self.auto_stop_reason(a)
@@ -1009,7 +1153,12 @@ class RemoteDigital:
                 self.status = f"Auto CQ · waiting for meter ({age:.1f}s)"
                 return
             if age >= 2:
-                return self.stop_auto(f"No meter for {age:.1f}s", now)
+                self.stop_auto(f"No meter for {age:.1f}s", now, ws)
+                # Request Stop on this tick, before another blocking read.
+                if self.stop_due is not None and self.control:
+                    ws.send("ft8 stop")
+                    self.stop_due = now + 1
+                return
         if self.stop_due is not None:
             if a and a.resume and now >= a.resume:
                 return self.fault("Stop not confirmed · check radio")
@@ -1018,14 +1167,21 @@ class RemoteDigital:
                 self.stop_due = now + 1
                 self.status = "Stop requested · check radio"
             return
+        if self.offset is not None:
+            self.confirm_offset(ws, now)
+            if self.offset is not None or self.radio_state.get("tx_fault"):
+                return
         if a and a.resume is not None:
             if self.active or self.sending or f.get("tx"):
                 return self.fault("Unexpected TX during Auto CQ")
             # Process an incoming answer as soon as it decodes. Waiting for
             # the fallback deadline can miss the next eligible transmit slot.
-            msg = a.response(
-                self.fresh_answers(a, now), self.spec.period, f.get("next", "")
-            )
+            queued = f.get("next", "")
+            # A late decode can recreate the logged partner's 73 after
+            # Stop. It is disarmed. Do not repeat it or hide a new caller.
+            if a.finished_signoff(queued):
+                queued = ""
+            msg = a.response(self.fresh_answers(a, now), self.spec.period, queued)
             if msg:
                 call = call_fields(msg)[0]
                 a.queue.pop(call, None)
@@ -1033,8 +1189,12 @@ class RemoteDigital:
             elif now < a.resume:
                 self.status = "Auto CQ · listening"
                 return
-            elif f.get("next"):
-                return self.fault("Check radio reply: " + f["next"][:32])
+            elif queued:
+                self.stop_auto("Check radio reply", now)
+                self.status = self.radio_state["tx_fault"] = (
+                    "Check radio reply: " + queued[:32]
+                )
+                return
             else:
                 msg = a.choose(self.live_rows(now), self.worked)
             if msg is False:
@@ -1059,8 +1219,7 @@ class RemoteDigital:
                 return self.fault("TX not confirmed. Stop on radio")
         if self.radio_state.get("tx_fault"):
             return
-        # A direct answer may also arrive while waiting for the firmware
-        # to acknowledge a fallback offset, before that call has been sent.
+        # Give a direct answer priority over a pending fallback call.
         if (
             a
             and a.phase == "target"
@@ -1192,10 +1351,21 @@ class RemoteDigital:
             else "Remote RX" if self.ready else "Waiting for radio"
         )
 
+    def needs_rx_check(self):
+        return bool(
+            self.tuning
+            or self.active
+            or self.auto_active
+            or self.sending
+            or self.stop_due is not None
+            or self.radio_state.get("tx_fault")
+        )
+
     def run(self, host, port):
         delay = 1
         while not self.stop.is_set():
             try:
+                self.stage = "connect"
                 self.session(host, port)
                 break
             except Exception as exc:
@@ -1203,14 +1373,23 @@ class RemoteDigital:
                     self.volume = PanelVolume()
                     self.radio_state["panel_volume"] = None
                     self.atu_startup = self.atu_band = False
-                    unsafe = (
-                        self.tuning
-                        or self.active
-                        or self.auto_active
-                        or self.sending
-                        or self.stop_due is not None
-                        or self.radio_state.get("tx_fault")
-                    )
+                    unsafe = self.monitor_only or self.needs_rx_check()
+                    if not self.recovering:
+                        delay = 1
+                        age = time.monotonic() - self.meter
+                        diagnostic = dict(
+                            time=int(time.time()),
+                            stage=self.stage,
+                            error=type(exc).__name__,
+                            meter_age=round(age, 2) if math.isfinite(age) else None,
+                            locked=bool(unsafe),
+                            active=self.active,
+                            sending=self.sending,
+                            automatic=self.auto_active,
+                            tuning=self.tuning,
+                        )
+                    else:
+                        diagnostic = None
                     self.atu = None
                     self.control = self.authorized = self.may_tx = False
                     self.target = self.waiting = self.offset = None
@@ -1218,17 +1397,23 @@ class RemoteDigital:
                     self.activate(clear=True)
                     self.session_revision += 1
                     if unsafe:
-                        self.rounds = self.pending = None
+                        # Reattach as an observer only. Never replay a pending
+                        # command, assume ownership, or stop another operator.
+                        self.monitor_only = True
+                        self.rounds = self.pending = self.stop_due = None
+                        self.owned = self.opened = False
+                        self.started = self.tone_start = None
+                        self.slot_due = self.last_rf = None
                         self.radio_state["tx_fault"] = (
-                            "Connection lost · verify RX on radio"
+                            "Control lost · use Stop on radio"
                         )
-                        self.status = self.radio_state["tx_fault"]
-                        break
                     self.recovering = True
                     self.status = "Reconnecting · " + type(exc).__name__
                     self.panel, self.ft, self.frequency = {}, {}, None
                     self.claimed = False
                     self.changes = 0
+                if diagnostic:
+                    save_disconnect(diagnostic)
                 if self.stop.wait(delay):
                     break
                 delay = min(8, delay * 2)
@@ -1238,26 +1423,98 @@ class RemoteDigital:
         self.control = self.recovering = False
         self.stop.set()
 
+    def service_gap(self, ws, now, last, msg):
+        """Keep Stop available while waiting for the stream to catch up."""
+        if self.sync_since is None:
+            if now - last < 2:
+                return False
+            self.sync_since = last
+            self.sync_id = self.sync_at = None
+            self.atu_startup = self.atu_band = False
+            self.target = self.waiting = self.offset = None
+            self.volume = PanelVolume()
+            self.radio_state["panel_volume"] = None
+            if self.atu:
+                self.atu.release(ws)
+                self.atu = None
+                self.radio_state["tuner"] = None
+                self.fault("ATU interrupted · check radio")
+            if self.rounds:
+                self.stop_auto(f"No meter for {now - self.meter:.1f}s", now, ws)
+            elif self.owned or self.pending:
+                self.fault("Remote stalled · verify TX stopped on radio")
+            if self.stop_due is not None:
+                self.stop_due = now
+        if now - self.sync_since >= 15:
+            self.stage = "stream silence" if now - last >= 5 else "sync timeout"
+            raise TimeoutError()
+        if (
+            self.stop_due is not None
+            and self.control
+            and not self.monitor_only
+            and now >= self.stop_due
+        ):
+            ws.send("ft8 stop")
+            self.stop_due = now + 1
+        self.status = (
+            "Stop requested · check radio"
+            if self.stop_due is not None
+            else "Remote stalled · waiting for live data"
+        )
+        if msg is None:
+            return True
+        # A matching pong comes after the queued backlog. Require a new
+        # meter after that boundary before accepting another user action.
+        if self.sync_id is not None and msg == f"pong {self.sync_id}":
+            self.sync_id = 0
+            self.meter = -float("inf")
+            self.status = "Waiting for fresh radio meter"
+            return True
+        self.receive(msg)
+        if self.sync_id == 0:
+            if isinstance(msg, str) and msg.startswith(("m ", "t ")):
+                self.sync_since = self.sync_at = self.sync_id = None
+                self.status = self.radio_state.get("tx_fault") or "Remote RX"
+            return True
+        if self.sync_at is None or now - self.sync_at >= 3:
+            self.probe_id += 1
+            self.sync_id = self.probe_id
+            self.sync_at = self.last_ping = now
+            ws.send(f"ping {self.sync_id}")
+        return True
+
     def session(self, host, port):
         with contextlib.closing(connect(host, port)) as ws:
+            self.sync_since = self.sync_id = self.sync_at = None
+            self.last_frame = self.last_tick = None
+            self.probe_at = self.probe_rtt = None
+            self.loop_gap = 0
+            self.stage = "subscribe"
             subscribe(ws, host, port)
             self.ready_at = time.monotonic() + 2.5
             last = time.monotonic()
+            lost_armed = False
             try:
                 while not self.stop.is_set():
+                    self.stage = "read"
+                    msg = None
                     if select.select([ws.sock], [], [], 0.05)[0]:
-                        msg = ws.recv()
-                        if not msg:
-                            raise ConnectionError()
-                        last = time.monotonic()
-                        with self.lock:
-                            self.receive(msg)
+                        msg = read_remote_frame(ws)
                     now = time.monotonic()
-                    if now - last > 5 or (
-                        now - self.ready_at > 5 and now - self.meter > 5
-                    ):
-                        raise TimeoutError()
                     with self.lock:
+                        self.stage = "sync"
+                        syncing = self.service_gap(ws, now, last, msg)
+                        if msg is not None:
+                            last = now
+                        if syncing:
+                            continue
+                        if msg is not None:
+                            self.stage = "decode"
+                            self.receive(msg)
+                        if now - self.ready_at > 5 and now - self.meter > 5:
+                            self.stage = "meter silence"
+                            raise TimeoutError()
+                        self.stage = "tick"
                         if (
                             self.recovering
                             and self.panel
@@ -1267,11 +1524,20 @@ class RemoteDigital:
                             self.recovering = False
                             radio_identity.refresh(host)
                         self.tick(ws, now)
+            except Exception:
+                # Remember risk even if cleanup below gets a Stop acknowledgement.
+                with self.lock:
+                    lost_armed = self.needs_rx_check()
+                raise
             finally:
                 if self.atu:
                     self.atu.release(ws)
-                if self.control and (
-                    self.stop.is_set() or self.active or self.stop_due
+                observer = self.monitor_only
+                self.monitor_only |= lost_armed
+                if (
+                    not observer
+                    and self.control
+                    and (self.stop.is_set() or self.active or self.stop_due)
                 ):
                     if self.active or self.stop_due:
                         ws.send("ft8 stop")

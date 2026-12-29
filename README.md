@@ -46,6 +46,8 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   switch its protocol or band. Keep the radio's clock synchronized. The
   radio runs the decoder, sequences contacts, generates tones and logs
   contacts. This app displays radio decodes and its audio waterfall.
+  Selecting a TX offset enables Hold Freq on the radio. It stays enabled until
+  you change it on the radio. Auto CQ respects Hold even when hunting other CQs.
   Cardputer uses W to toggle the waterfall and Tab for the menu.
 - Set your licensed call, grid, power, retries, Auto and Hold **on the radio**.
   Verify dial, antenna, TX offset, band permissions, time and station identity.
@@ -90,6 +92,10 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   firmware may repeat automatically, including after a disconnect. Supervise
   the radio. Use Space on Cardputer or Ctrl+Space on desktop to request Stop.
   Verify TX and CQ are off on the radio and press Stop there if needed.
+  After a link loss during an armed exchange the display can reconnect
+  in **Monitor only**. The app cannot stop the radio in this state.
+  Press Stop on the radio, verify disarmed receive, then choose **Clear
+  warning** to restore control. Start Auto CQ separately when ready.
   An early end, excess power, SWR over 2 or stale meters triggers a stop
   request during an app-initiated exchange. Network commands can be delayed.
   Never rely on the frontend as the only stop control.

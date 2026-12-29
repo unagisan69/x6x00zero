@@ -1160,8 +1160,11 @@ class DesktopApp(DesktopLog):
         auto = self.button(bar, "Auto CQ", lambda: self.ft8_action("auto_cq"))
         auto.pack(side="left", padx=3)
         self.automation_buttons["auto_cq"] = (auto, "Auto CQ")
-        self.button(bar, "Call CQ", lambda: self.ft8_action("cq")).pack(side="left", padx=3)
-        self.button(bar, "Tune antenna (RF)", lambda: self.ft8_action("tuner")).pack(side="left", padx=3)
+        self.digital_tx_buttons = []
+        for label, action in (("Call CQ", "cq"), ("Tune antenna (RF)", "tuner")):
+            button = self.button(bar, label, lambda a=action: self.ft8_action(a))
+            button.pack(side="left", padx=3)
+            self.digital_tx_buttons.append(button)
         self.style.configure(
             "ActiveMode.TButton", background="#285c43", foreground="#e0ffe9"
         )
@@ -1197,8 +1200,10 @@ class DesktopApp(DesktopLog):
         footer = ttk.Frame(frame)
         footer.pack(fill="x", pady=(8, 0))
         for label, action in (("Call Selected", "call_selected"), ("Reply / continue", "reply")):
-            self.button(footer, label, lambda a=action: self.ft8_action(a)).pack(side="left", padx=3)
-        self.button(footer, "Record selected QSO", self.record_decode).pack(
+            button = self.button(footer, label, lambda a=action: self.ft8_action(a))
+            button.pack(side="left", padx=3)
+            self.digital_tx_buttons.append(button)
+        self.button(footer, "Record QSO", self.record_decode).pack(
             side="left", padx=6
         )
         self.button(footer, "Follow newest", self.follow_decodes).pack(side="left")
@@ -2090,6 +2095,11 @@ class DesktopApp(DesktopLog):
         else:
             info = status
         recovering = bool(s.station and getattr(s.station, "recovering", False))
+        blocked = s.rx.tx_block_reason if getattr(s.rx, "native", False) is True else ""
+        if blocked and not s.rx.monitor_only:
+            info = blocked + "  ·  " + status
+        for button in getattr(self, "digital_tx_buttons", ()):
+            button.configure(state="disabled" if blocked else "normal")
         active_action = getattr(s.station, "automation_action", None)
         for action, (button, label) in getattr(self, "automation_buttons", {}).items():
             active = action == active_action
@@ -2097,6 +2107,7 @@ class DesktopApp(DesktopLog):
                 rounds = getattr(s.station, "rounds", None)
                 label = "Stop Auto CQ" + (f" ({len(rounds.queue)})" if rounds and rounds.queue else "")
             button.configure(
+                state="disabled" if blocked and not active else "normal",
                 text=(("⟳ " if recovering else "● ") if active else "") + label,
                 style=(
                     ("RecoveryMode.TButton" if recovering else "ActiveMode.TButton")
@@ -2215,6 +2226,12 @@ class DesktopApp(DesktopLog):
             self.save_station_button.configure(
                 state="disabled" if s.armed else "normal"
             )
+            # Reconnected observers cannot send Stop or take control.
+            observer = getattr(rx, "monitor_only", False) is True
+            self.global_stop.configure(
+                text="Stop on radio" if observer else "■ Stop TX",
+                state="disabled" if observer else "normal",
+            )
             fault = rx.radio_state.get("tx_fault") if rx else None
             connection_error = (
                 rx.status
@@ -2254,7 +2271,12 @@ class DesktopApp(DesktopLog):
             if error and error != self.alert_error:
                 self.alerts.send("x6x00zero error", str(error), error=True)
             self.alert_error = error
-            if recovering and not fault:
+            if observer:
+                self.notice.configure(
+                    text="Monitor only · Auto CQ off · use radio controls",
+                    foreground=RED,
+                )
+            elif recovering and not fault:
                 self.notice.configure(text=s.station.status, foreground="#e6c273")
             elif fault:
                 self.notice.configure(text="Check radio · " + str(fault), foreground=RED)
@@ -2328,7 +2350,7 @@ class DesktopApp(DesktopLog):
                 elif s.mode == "ft8":
                     self.refresh_decodes()
                 state = rx.radio_state
-                if state.get("ptt") or s.armed:
+                if state.get("ptt") or s.armed or (observer and rx.ft.get("tx")):
                     now = time.monotonic()
                     swr = fresh_meter(state, "swr", now)
                     watts = fresh_meter(state, "watts", now)

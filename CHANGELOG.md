@@ -1,3 +1,34 @@
+# x6x00zero 0.4.11
+
+Confirm Hold Freq and the selected TX offset on the radio. Keep that offset during Auto CQ fallback calls.
+
+# x6x00zero 0.4.10 (local preview)
+
+Keep partial Remote frames buffered during temporary network stalls.
+Continue checking Stop and the armed two-second meter cutoff while waiting. Include Linux TCP
+counters in stale-meter reports. Show monitor-only recovery and direct
+operators to the radio when Remote Stop is unavailable. Pause desktop TX
+controls during ATU and display the original interlock reason.
+
+# x6x00zero 0.4.9 (local preview)
+
+Continue Auto CQ if the radio queues another 73 for the same logged
+partner after a completed 73 or RR73. Preserve the listening window and
+priority for new callers and repeated reports. Record unresolved queue
+stops without saving callsigns or message text.
+
+# x6x00zero 0.4.8 (local preview)
+
+Probe Remote during Auto CQ meter gaps. Record frame age, worker timing
+and probe response in last-auto-stop.json. Send Stop on the same tick
+as the armed two-second meter cutoff.
+
+# x6x00zero 0.4.7 (local preview)
+
+Restore the FT8/FT4 display after an interrupted armed session. Check the
+radio and use Clear warning once disarmed RX is confirmed. Auto CQ and
+the tuner stay stopped. Save the last interruption in last-remote-disconnect.json.
+
 # x6x00zero 0.4.6
 
 Show the specific Auto CQ interlock and keep the latest guard failure

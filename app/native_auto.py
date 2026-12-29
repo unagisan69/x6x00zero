@@ -101,6 +101,16 @@ class Rounds:
             self.partner = parts[0]
             self.queue.pop(self.partner, None)
 
+    def finished_signoff(self, queued):
+        """Only a duplicate final 73 for this round's logged partner is spent."""
+        pair = f"{self.partner} {self.own}"
+        return (
+            self.resume is not None
+            and self.partner in self.completed
+            and queued == f"{pair} 73"
+            and self.last_sent in (f"{pair} 73", f"{pair} RR73")
+        )
+
     def response(self, rows, period, queued=""):
         """New directed traffic after the last TX, in firmware ID order."""
         for m, i, age in rows:

@@ -10,6 +10,9 @@ from native_remote import RemoteDigital, token_path, pair
 
 class RemoteTests(unittest.TestCase):
     def setUp(self):
+        diagnostics = patch("native_remote.save_disconnect")
+        self.diagnostic = diagnostics.start()
+        self.addCleanup(diagnostics.stop)
         self.ws = Mock()
         self.rx = r = RemoteDigital("FT8")
         r.ready_at = 0
@@ -30,6 +33,7 @@ class RemoteTests(unittest.TestCase):
             qso=0,
             nocall=0,
             txf=1500,
+            hold=1,
         )
         r.receive("ft8 " + json.dumps(self.f))
         r.receive("m -91")
@@ -215,6 +219,8 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(r.set_offset(fraction=0.25))
         self.tick()
         self.ws.send.assert_called_once_with("ft8 txfreq 800")
+        self.update(txf=800)
+        self.tick()
         self.assertTrue(r.set_offset(step=10))
         self.update(sending=1)
         self.tick()
@@ -304,6 +310,157 @@ class RemoteTests(unittest.TestCase):
         self.panel_update(pwr=10)
         with patch("radio_identity.station_for", return_value={}):
             self.assertIn("identity", r.auto_stop_reason(a))
+
+    def test_stall_retains_socket_until_matching_pong_and_new_meter(self):
+        r = self.rx
+        now = time.monotonic()
+        r.atu_startup = True
+        self.assertTrue(r.service_gap(self.ws, now, now - 8.43, None))
+        self.assertFalse(r.ready or r.atu_startup)
+        self.assertFalse(r.action("cq"))
+        r.service_gap(self.ws, now, now - 8.43, "m -72")
+        self.ws.send.assert_called_once_with("ping 1")
+        r.service_gap(self.ws, now, now, "pong 9")
+        self.assertFalse(r.ready)
+        r.service_gap(self.ws, now, now, "pong 1")
+        self.assertFalse(r.ready)
+        self.assertFalse(r.action("auto_cq"))
+        r.service_gap(self.ws, now, now, "m -71")
+        self.assertTrue(r.ready)
+        self.assertFalse(r.tuning or r.pending or r.auto_active)
+        self.ws.send.assert_called_once_with("ping 1")
+
+    def test_auto_stall_stops_before_sync_and_never_rekeys(self):
+        self.auto_start()
+        self.update(sending=1)
+        r = self.rx
+        r.meter -= 2.01
+        now = time.monotonic()
+        self.ws.reset_mock()
+        r.service_gap(self.ws, now, now - 2.01, None)
+        self.ws.send.assert_called_once_with("ft8 stop")
+        self.assertFalse(r.auto_active)
+        self.assertFalse(r.action("clear_fault"))
+        self.f.update(tx=0, cq=0, sending=0, next="")
+        r.service_gap(self.ws, now + 6.4, now - 2.01, "ft8 " + json.dumps(self.f))
+        self.assertIsNone(r.stop_due)
+        r.service_gap(self.ws, now + 6.5, now + 6.4, "pong 1")
+        r.service_gap(self.ws, now + 6.6, now + 6.5, "m -80")
+        self.tick()
+        self.assertIn("tx_fault", r.radio_state)
+        self.assertFalse(r.active or r.auto_active or r.tuning)
+        self.assertEqual(
+            [c.args[0] for c in self.ws.send.call_args_list],
+            ["ft8 stop", "ft8 stop", "ping 1"],
+        )
+
+    def test_unanswered_sync_retries_then_expires(self):
+        r = self.rx
+        now = time.monotonic()
+        r.service_gap(self.ws, now, now - 2.5, "m -71")
+        r.service_gap(self.ws, now + 3.2, now, "m -71")
+        self.ws.send.assert_called_with("ping 2")
+        r.service_gap(self.ws, now + 3.4, now + 3.2, "pong 1")
+        self.assertFalse(r.ready)
+        with self.assertRaises(TimeoutError):
+            r.service_gap(self.ws, now + 13, now + 3.4, None)
+
+    def test_partial_frame_yields_then_resumes_without_losing_framing(self):
+        import socket, websocket
+        from native_remote import read_remote_frame
+
+        local, peer = socket.socketpair()
+        with local, peer:
+            ws = websocket.WebSocket()
+            ws.sock = local
+            ws.settimeout(2)
+            peer.sendall(b"\x81\x05m ")
+            self.assertIsNone(read_remote_frame(ws))
+            self.assertEqual(ws.gettimeout(), 2)
+            peer.sendall(b"-91\x81\x05m -80")
+            self.assertEqual(read_remote_frame(ws), "m -91")
+            self.assertEqual(read_remote_frame(ws), "m -80")
+            peer.close()
+            with self.assertRaises(websocket.WebSocketConnectionClosedException):
+                read_remote_frame(ws)
+
+    def test_partial_frame_does_not_mask_stop_or_extend_meter(self):
+        from native_remote import read_remote_frame, WebSocketTimeoutException
+
+        self.auto_start()
+        self.ws.recv.side_effect = WebSocketTimeoutException()
+        self.rx.meter -= 2.1
+        self.assertIsNone(read_remote_frame(self.ws))
+        self.tick()
+        self.ws.send.assert_called_with("ft8 stop")
+        self.assertFalse(self.rx.auto_active)
+
+    def test_heartbeat_rate_and_stop_priority(self):
+        r = self.rx
+        r.last_ping = r.meter - 5.1
+        self.tick()
+        self.tick()
+        self.ws.send.assert_called_once_with("ping")
+        r.receive("pong")
+        r.owned = True
+        r.stop_tx()
+        r.last_ping -= 6
+        self.ws.reset_mock()
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 stop")
+
+    def test_socket_counters_optional_and_no_peer_info(self):
+        from native_remote import tcp_status
+
+        raw = bytearray(104)
+        struct.pack_into("=I", raw, 24, 2)
+        struct.pack_into("=I", raw, 100, 5)
+        with patch("native_remote.sys.platform", "linux"), patch(
+            "native_remote.socket.TCP_INFO", 11, create=True
+        ):
+            self.ws.sock.getsockopt.return_value = bytes(raw)
+            self.assertEqual(tcp_status(self.ws)["unacked"], 2)
+            self.assertEqual(tcp_status(self.ws)["total_retrans"], 5)
+            self.ws.sock.getsockopt.side_effect = OSError()
+            self.assertEqual(tcp_status(self.ws), {})
+
+    def test_meter_probe_does_not_extend_armed_timeout(self):
+        self.auto_start()
+        r = self.rx
+        r.host = "test.local"
+        self.ws.reset_mock()
+        r.meter -= 0.6
+        meter = r.meter
+        self.tick()
+        self.tick()
+        self.ws.send.assert_called_once_with("ping 1")
+        r.receive("pong 2")
+        self.assertIsNone(r.probe_rtt)
+        r.receive("pong 1")
+        self.assertEqual(meter, r.meter)
+        r.meter -= 1.5
+        with patch("native_remote.threading.Thread") as worker:
+            self.tick()
+            diagnostic = worker.call_args.kwargs["args"][0]
+        self.ws.send.assert_called_with("ft8 stop")
+        self.assertFalse(r.auto_active)
+        self.assertTrue(diagnostic["probe_sent"])
+        self.assertIsNotNone(diagnostic["probe_rtt_s"])
+        self.assertLess(diagnostic["frame_age_s"], 0.5)
+
+    def test_fresh_meter_resets_probe_and_late_pong_is_ignored(self):
+        self.auto_start()
+        r = self.rx
+        r.meter -= 0.6
+        self.tick()
+        r.receive("m -90")
+        r.receive("pong 1")
+        self.assertIsNone(r.probe_at)
+        self.assertIsNone(r.probe_rtt)
+        r.meter -= 0.6
+        self.tick()
+        self.ws.send.assert_called_with("ping 2")
+        self.assertTrue(r.auto_active)
 
     def test_auto_stale_armed_stops_at_two_seconds(self):
         self.auto_start()
@@ -475,6 +632,50 @@ class RemoteTests(unittest.TestCase):
         self.ws.send.assert_called_with("ft8 reply 200")
         self.assertIsNone(self.rx.rounds.resume)
 
+    def logged_signoff(self, tail="73"):
+        self.auto_start()
+        self.update(cq=0, tx=1, next="W1AW K1ABC " + tail)
+        self.update(logged="W1AW", logged_s=0)
+        self.send_slot()
+        self.update(tx=0, next="W1AW K1ABC 73")
+        self.ws.reset_mock()
+
+    def test_late_logged_73_waits_then_resumes_once(self):
+        self.logged_signoff()
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.rx.rounds.resume = time.monotonic()
+        self.tick()
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 cq")
+        self.assertEqual(self.rx.qso_revision, 1)
+
+    def test_logged_73_does_not_mask_new_caller(self):
+        self.logged_signoff()
+        self.directed(203, "K1ABC W2ABC FN31")
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 203")
+
+    def test_logged_73_does_not_mask_repeated_report(self):
+        self.logged_signoff("RR73")
+        self.directed(204, "K1ABC W1AW R-18")
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 204")
+
+    def test_signoff_requires_same_logged_pair_and_completed_tx(self):
+        self.logged_signoff()
+        a = self.rx.rounds
+        for text in ("W2ABC K1ABC 73", "W1AW K2ABC 73", "W1AW K1ABC -08"):
+            self.assertFalse(a.finished_signoff(text))
+        a.last_sent = "W1AW K1ABC -08"
+        self.assertFalse(a.finished_signoff("W1AW K1ABC 73"))
+        a.last_sent = "W1AW K1ABC 73"
+        a.completed.clear()
+        a.resume = time.monotonic()
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.assertIn("Check radio reply", self.rx.status)
+
     def test_repeated_report_after_logged_rr73(self):
         self.auto_start()
         self.update(cq=0, tx=1, next="W1AW K1ABC RR73")
@@ -613,7 +814,39 @@ class RemoteTests(unittest.TestCase):
         self.ws.send.assert_called_with("ft8 stop")
         self.assertFalse(self.rx.auto_active)
 
-    def test_caller_before_target_offset_confirmed(self):
+    def test_offset_waits_for_hold_and_frequency_before_reply(self):
+        self.update(hold=0)
+        self.rx.receive(struct.pack("<4H", 65533, 32, 100, 2900) + bytes(32))
+        self.assertTrue(self.rx.set_offset(fraction=0.25))
+        self.tick()
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 hold")
+        self.assertFalse(self.rx.action("cq", dial=7074000))
+        self.update(hold=1)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.ws.send.call_count, 2)
+        self.ws.send.assert_called_with("ft8 txfreq 800")
+        self.assertFalse(self.rx.action("cq", dial=7074000))
+        self.update(txf=800)
+        self.tick()
+        self.row()
+        self.rx.action("call_selected", self.rx.rows[-1][0], 7074000)
+        self.tick()
+        self.ws.send.assert_called_with("ft8 reply 124")
+        self.assertEqual(self.ws.send.call_count, 3)
+
+    def test_hold_timeout_never_toggles_twice(self):
+        self.update(hold=0)
+        self.rx.receive(struct.pack("<4H", 65533, 32, 100, 2900) + bytes(32))
+        self.assertTrue(self.rx.set_offset(step=10))
+        self.tick()
+        self.rx.offset_deadline -= 4
+        self.tick()
+        self.assertIn("tx_fault", self.rx.radio_state)
+        self.ws.send.assert_called_once_with("ft8 hold")
+
+    def test_fallback_holds_offset_and_yields_to_caller(self):
         self.auto_start()
         self.send_slot()
         self.send_slot()
@@ -621,7 +854,9 @@ class RemoteTests(unittest.TestCase):
         self.row()
         self.rx.rounds.resume = time.monotonic()
         self.tick()
-        self.ws.send.assert_called_with("ft8 txfreq 700")
+        self.ws.send.assert_called_with("ft8 reply 124")
+        self.assertFalse(any(c.args[0].startswith("ft8 txfreq") for c in self.ws.send.call_args_list))
+        self.update(tx=1, next="W1AW K1ABC FN42", hold=1, qso=1)
         self.directed(434, "K1ABC WB9XYZ EN50")
         self.tick()
         self.ws.send.assert_called_with("ft8 reply 434")
@@ -852,6 +1087,25 @@ class RemoteTests(unittest.TestCase):
         self.assertIn("tx_fault", self.rx.radio_state)
         self.assertEqual(self.ws.send.call_count, 6)
 
+    def test_atu_blocks_tx_without_queuing_or_hiding_fault(self):
+        r = self.rx
+        r.atu_startup = True
+        self.assertIn("Preparing ATU", r.tx_block_reason)
+        self.assertFalse(r.action("auto_cq"))
+        r.atu_startup = False
+        self.panel_update(atu=1)
+        self.assertTrue(r.action("tuner", dial=7074000))
+        self.assertFalse(r.action("cq"))
+        self.assertEqual(r.status, r.atu.status)
+        r.stop_tx()
+        self.tick()
+        self.assertFalse(r.tx_block_reason)
+        self.assertFalse(r.pending or r.rounds)
+        self.ws.send.assert_not_called()
+        r.fault("Power or SWR limit")
+        self.assertFalse(r.action("auto_cq"))
+        self.assertEqual(r.status, "Power or SWR limit")
+
     def test_manual_atu_and_stop_before_press(self):
         self.panel_update(atu=1)
         self.assertTrue(self.rx.action("tuner", dial=7074000))
@@ -934,13 +1188,57 @@ class RemoteTests(unittest.TestCase):
         self.assertIsNone(self.rx.target)
         self.assertFalse(self.rx.control)
 
-    def test_no_retry_after_armed_disconnect(self):
+    def test_armed_disconnect_only_retries_as_observer(self):
         self.auto_start()
-        self.rx.session = Mock(side_effect=TimeoutError())
-        self.rx.run("test.local", 50002)
-        self.rx.session.assert_called_once()
-        self.assertIn("tx_fault", self.rx.radio_state)
-        self.assertFalse(self.rx.auto_active)
+        r = self.rx
+        r.owned = True
+        r.stop_due = time.monotonic()
+        r.session = Mock(side_effect=[TimeoutError("private data"), None])
+        with patch.object(r.stop, "wait", return_value=False):
+            r.run("test.local", 50002)
+        self.assertEqual(r.session.call_count, 2)
+        self.assertTrue(r.monitor_only)
+        self.assertIn("tx_fault", r.radio_state)
+        self.assertFalse(r.auto_active or r.owned or r.stop_due or r.pending)
+        data = self.diagnostic.call_args.args[0]
+        self.assertNotIn("private data", json.dumps(data))
+        self.assertTrue(data["locked"])
+        r.stop.clear()
+        r.receive("role operate 1 x6x00zero")
+        self.assertFalse(r.action("clear_fault"))
+        r.receive("state " + json.dumps(self.panel))
+        self.update(tx=1, sending=1)
+        r.receive("m -91")
+        self.ws.reset_mock()
+        self.tick()
+        self.assertIn("Radio transmitting", r.status)
+        self.assertFalse(r.action("clear_fault"))
+        self.update(tx=1, sending=0, cq=0, next="")
+        self.tick()
+        self.assertIn("Radio armed", r.status)
+        self.assertFalse(r.action("clear_fault"))
+        self.update(tx=0, sending=0, cq=0, next="")
+        r.meter -= 3
+        self.assertFalse(r.action("clear_fault"))
+        r.receive("m -91")
+        self.tick()
+        self.assertFalse(r.action("auto_cq"))
+        self.ws.send.assert_not_called()
+        r.action("clear_fault")
+        self.assertFalse(r.monitor_only)
+        self.assertNotIn("tx_fault", r.radio_state)
+        self.tick()
+        self.ws.send.assert_called_once_with("control take")
+
+    def test_repeated_timeout_preserves_first_failure(self):
+        r = self.rx
+        r.session = Mock(side_effect=[ConnectionResetError(), TimeoutError(), None])
+        with patch.object(r.stop, "wait", return_value=False):
+            r.run("test.local", 50002)
+        self.diagnostic.assert_called_once()
+        self.assertEqual(
+            self.diagnostic.call_args.args[0]["error"], "ConnectionResetError"
+        )
 
     def test_private_pairing(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(
