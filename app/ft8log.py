@@ -32,6 +32,7 @@ DEFAULTS = {
     "cq_period": "Even",
     "qso_beep": True,
     "hide_worked": False,
+    "worked_24h": False,
     "show_all_decodes": False,
     "auto_indefinite": False,
     "auto_cq_count": "2",
@@ -70,8 +71,22 @@ DIGITAL_LIMITS = {
 }
 
 
+WORKED_WINDOWS = ("Off", "Last 24 hours", "All time")
+
+
+def worked_window(settings):
+    if not settings.get("hide_worked"):
+        return WORKED_WINDOWS[0]
+    return WORKED_WINDOWS[1 if settings.get("worked_24h") else 2]
+
+
+def set_worked_window(settings, window):
+    index = WORKED_WINDOWS.index(window)
+    settings.update(hide_worked=index != 0, worked_24h=index == 1)
+
+
 def validate_digital(settings):
-    for key in ("hide_worked", "show_all_decodes", "auto_indefinite"):
+    for key in ("hide_worked", "worked_24h", "show_all_decodes", "auto_indefinite"):
         if type(settings.get(key, DEFAULTS[key])) is not bool:
             raise ValueError("Digital switches must be on or off")
     for key, (label, low, high) in DIGITAL_LIMITS.items():
@@ -137,7 +152,7 @@ def request(url, data, form=False):
                 "application/x-www-form-urlencoded" if form else "application/json"
             ),
             "Accept": "application/json",
-            "User-Agent": "x6x00zero/0.4.11",
+            "User-Agent": "x6x00zero/0.4.13",
         },
     )
     with urllib.request.urlopen(req, timeout=10) as response:

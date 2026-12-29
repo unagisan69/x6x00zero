@@ -146,6 +146,70 @@ class RemoteTests(unittest.TestCase):
         self.tick()
         self.ws.send.assert_called_once_with("ft8 reply 124")
 
+    def test_selected_cq_is_not_replaced_by_later_station_activity(self):
+        self.row()
+        msg = self.rx.rows[-1][0]
+        self.directed(125, "K1ABC W1AW -06")
+        self.assertTrue(self.rx.action("call_selected", msg, 7074000))
+        self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 124")
+
+    def test_expired_selection_does_not_disable_next_click(self):
+        self.row()
+        old = self.rx.rows[-1][0]
+        self.rx.latest_id += 48
+        self.assertFalse(self.rx.action("call_selected", old, 7074000))
+        self.assertIn("expired", self.rx.status)
+        self.assertFalse(self.rx.tx_block_reason)
+        with patch("radio_identity.station_for", return_value={"callsign": "K1ABC"}):
+            reply = self.directed(180, "K1ABC WB9XYZ R-10")
+            self.assertTrue(self.rx.action("reply", reply, 7074000))
+            self.tick()
+        self.ws.send.assert_called_once_with("ft8 reply 180")
+
+    def test_rollover_after_click_rejects_without_latching_fault(self):
+        self.row()
+        self.assertTrue(self.rx.action("reply", self.rx.rows[-1][0], 7074000))
+        self.rx.latest_id += 48
+        self.tick()
+        self.ws.send.assert_not_called()
+        self.assertIn("expired", self.rx.selection_error)
+        self.assertIsNone(self.rx.pending)
+        self.assertFalse(self.rx.tx_block_reason)
+
+    def test_unrelated_and_local_rows_cannot_start_contacts(self):
+        with patch("radio_identity.station_for", return_value={"callsign": "K1ABC"}):
+            unrelated = self.directed(125, "W1AW WB9XYZ -04")
+            for action in ("call_selected", "reply"):
+                self.assertFalse(self.rx.action(action, unrelated, 7074000))
+                self.tick()
+        self.ws.send.assert_not_called()
+
+    def test_desktop_waits_for_matching_radio_destination(self):
+        from desktop_ui import DesktopApp
+        from desktop_session import Sessions
+
+        self.row()
+        selected = self.rx.rows[-1][0]
+        ui = DesktopApp.__new__(DesktopApp)
+        ui.sessions = s = Sessions({"Receiver": None}, Mock())
+        s.station = s.rx = self.rx
+        s.configured = True
+        s.dial = 7074000
+        ui.notify = Mock()
+        ui.follow_decodes = Mock()
+        ui.selected_decode = Mock(return_value=selected)
+        ui.ft8_action("call_selected")
+        self.tick()
+        ui.check_reply()
+        self.update(tx=1, next="CQ K1ABC FN42")
+        ui.check_reply()
+        ui.follow_decodes.assert_not_called()
+        self.update(tx=1, next="W1AW K1ABC FN42")
+        ui.check_reply()
+        ui.follow_decodes.assert_called_once()
+        ui.notify.assert_called_with("Radio queued W1AW K1ABC FN42")
+
     def test_clear_invalidates_reply(self):
         self.row()
         old = self.rx.snapshot()[0][0]

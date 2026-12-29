@@ -321,6 +321,7 @@ class RemoteDigital:
         self.thread = None
         self.meter = self.last_row = -float("inf")
         self.started = self.stop_due = self.pending = None
+        self.selection_error = None
         self.owned = self.opened = False
         self.band_steps = 0
         self.band_pause = 0
@@ -342,6 +343,10 @@ class RemoteDigital:
         self.latest_id = 0
         self.last_log_event = None
         self.worked = set()
+        from radio_log import RadioLog
+        self.filter_log = RadioLog()
+        self.logged_times = {}
+        self.recent_filter = (None, frozenset())
         self.atu = None
         self.atu_startup = self.atu_band = False
         self.atu_notice = 0
@@ -482,6 +487,24 @@ class RemoteDigital:
                 self.latest_id = 0
                 self.worked.clear()
 
+    def visible_worked(self, band, settings, local):
+        """Called on the display thread. The Remote worker never fetches a log."""
+        from ft8history import DAY
+
+        if not (settings.get("hide_worked") and settings.get("worked_24h") and band):
+            return local
+        own = settings.get("callsign", "").upper()
+        if self.host and not self.sending and not self.tuning:
+            self.filter_log.refresh(host=self.host)
+        now = time.time()
+        logged = self.filter_log.recent_calls(band, self.spec.name, own, now)
+        with self.lock:
+            live = {call for (b, station, call), stamp in self.logged_times.items()
+                    if b == band and station == own and 0 <= now - stamp < DAY}
+        calls = logged.union(local, live)
+        self.recent_filter = (self.frequency, calls)
+        return calls
+
     def snapshot(self):
         with self.lock:
             rows = [m for m, _, _ in self.rows]
@@ -614,6 +637,9 @@ class RemoteDigital:
                         )
                         self.qso_revision += 1
                         self.worked.add(call)
+                        own = radio_identity.station_for(self.host).get("callsign", "")
+                        self.logged_times[band, own, call] = time.time() - age
+                        self.filter_log.next_read = 0
             complete = False
             # Remote's "in" is milliseconds to the upcoming slot. Zero can
             # also mean the slot is already underway. Keep the last positive
@@ -806,21 +832,17 @@ class RemoteDigital:
                 self.status = blocked
                 return False
             manual = name == "reply"
-            if manual:
-                own = radio_identity.station_for(self.host).get("callsign")
-                if (
-                    not own
-                    or value is None
-                    or value.local_tx
-                    or not directed_fields(value, own)[0]
-                    or value.text.endswith(" 73")
-                    or not any(
-                        m is value and age < 90
-                        for m, age in self.live_rows(time.monotonic())
-                    )
-                ):
-                    self.status = "Select a recent message addressed to you"
+            if name in ("call_selected", "reply"):
+                try:
+                    chosen = self.selected_row(value, time.monotonic())
+                except ValueError as exc:
+                    self.status = str(exc)
                     return False
+                # Only an addressed Reply may take over an Auto CQ exchange.
+                if chosen.text.startswith("CQ "):
+                    manual = False
+                    name = "call_selected"
+                value = chosen
             replace_cq = (
                 name in ("reply", "call_selected")
                 and (self.ft.get("cq") or manual)
@@ -852,8 +874,36 @@ class RemoteDigital:
                     self.fault(str(exc))
                     return False
                 name = "cq"
+            if value is not None and name in ("call_selected", "reply"):
+                self.selection_error = None
             self.queue_action(name, value, dial)
             return True
+
+    def selected_row(self, msg, now):
+        """Prefer the actual highlighted row, even if its station called again."""
+        if msg is None or msg.local_tx or not any(m is msg for m, _, _ in self.rows):
+            raise ValueError("Select a received line from this band")
+        call = call_fields(msg)[0]
+        own = radio_identity.station_for(self.host).get("callsign")
+        cq = msg.text.startswith("CQ ")
+        if not call or call == "..." or call == own:
+            raise ValueError("No other station on this line")
+        if not cq:
+            if not own:
+                raise ValueError("Radio callsign unavailable · reconnect Remote")
+            if not directed_fields(msg, own)[0] or msg.text.endswith(" 73"):
+                raise ValueError("Select a CQ or an unfinished message to " + own)
+        live = self.live_rows(now)
+        if any(m is msg and age < 90 for m, age in live):
+            return msg
+        if cq:
+            # An expired CQ may only be refreshed by a newer CQ from that call.
+            for m, age in live:
+                if not m.local_tx and call_fields(m)[0] == call:
+                    if m.slot >= msg.slot and age < 90 and m.text.startswith("CQ "):
+                        return m
+                    break
+        raise ValueError(call + " · line expired, select a newer decode")
 
     def queue_action(self, name, value, dial):
         # Let the radio apply Hold Freq to every reply, including fallback CQs.
@@ -922,7 +972,16 @@ class RemoteDigital:
             return self.fault("Check Remote control, RX, call and band")
         if not self.valid_power():
             return self.fault("Check radio power (maximum 10 W)")
-        if name != "cq":
+        if name != "cq" and not self.rounds:
+            # A row can roll out between the UI click and this worker tick.
+            # A selection error must not latch a hardware fault.
+            try:
+                msg = self.selected_row(msg, now)
+            except ValueError as exc:
+                self.status = self.selection_error = str(exc)
+                self.pending = None
+                return
+        elif name != "cq":
             live = self.live_rows(now)
             if (
                 msg is None
@@ -1196,7 +1255,12 @@ class RemoteDigital:
                 )
                 return
             else:
-                msg = a.choose(self.live_rows(now), self.worked)
+                worked = self.worked
+                if a.cfg.get("worked_24h"):
+                    # The firmware worked flag is undated and can span years.
+                    dial, calls = self.recent_filter
+                    worked = calls if dial == a.dial else ()
+                msg = a.choose(self.live_rows(now), worked)
             if msg is False:
                 self.rounds = None
                 return

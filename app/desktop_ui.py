@@ -17,6 +17,7 @@ from countries import activation_cq, country, message_country, short_country
 from desktop_session import Sessions
 from desktop_notifications import DesktopAlerts
 from ft8log import (
+    WORKED_WINDOWS, worked_window, set_worked_window,
     Logbook,
     load_settings,
     save_settings,
@@ -25,7 +26,7 @@ from ft8log import (
     report_text,
     test_service,
 )
-from ft8qso import contact_draft, finalize_contact
+from ft8qso import call_fields, contact_draft, finalize_contact
 from models import DEFAULT_PROFILE, RADIO_CHOICES, presets
 from bandplan import visible_edges, band_at, cw_segment
 from profiles import FIELDS, STEPS, ProfileStore
@@ -1194,6 +1195,7 @@ class DesktopApp(DesktopLog):
             "activation", background="#174d36", foreground="#a4eed0"
         )
         self.decode_tree.tag_configure("alternate", background="#14232d")
+        self.decode_tree.bind("<<TreeviewSelect>>", self.show_decode_target)
         self.decode_tree.bind("<Down>", self.decode_down)
         self.decode_tree.bind("<Up>", self.decode_up)
         self.decode_tree.bind("<Control-End>", lambda _: self.follow_decodes())
@@ -1248,6 +1250,44 @@ class DesktopApp(DesktopLog):
         selected = self.decode_tree.selection()
         return self.decode_rows.get(selected[0]) if selected else None
 
+    def show_decode_target(self, event=None):
+        msg = self.selected_decode()
+        if msg is None or not getattr(self.sessions.rx, "native", False):
+            return
+        if self.sessions.rx.tx_block_reason or getattr(self, "reply_selection", None):
+            return
+        call = call_fields(msg)[0]
+        if msg.local_tx or not call:
+            self.notify("Select a received CQ or message first")
+        else:
+            self.notify(f"Selected {call} · {msg.hz} Hz RX")
+
+    def check_reply(self):
+        request = getattr(self, "reply_selection", None)
+        if request is None:
+            return
+        station, selected, call, deadline = request
+        if station is not self.sessions.rx or station.radio_state.get("tx_fault"):
+            self.reply_selection = None
+            return
+        if station.pending:
+            return
+        error = station.selection_error
+        frame = station.ft
+        text = frame.get("next", "")
+        destination = text.partition(" ")[0].strip("<>")
+        if error:
+            self.reply_selection = None
+            self.notify(error, error=True)
+        elif station.owned and frame.get("tx") and destination == call:
+            self.reply_selection = None
+            if self.selected_decode() is selected:
+                self.follow_decodes()
+            self.notify("Radio queued " + text)
+        elif not station.owned or time.monotonic() >= deadline:
+            self.reply_selection = None
+            self.notify("No confirmation for " + call + " · check radio", error=True)
+
     def ft8_action(self, action):
         message = self.selected_decode() if action in ("reply", "call_selected") else None
         if action in ("reply", "call_selected") and message is None:
@@ -1263,7 +1303,9 @@ class DesktopApp(DesktopLog):
         self.sessions.action(action, message)
         if message is not None:
             if getattr(self.sessions.station, "native", False) is True:
-                self.reply_selection = message
+                call = call_fields(message)[0]
+                self.reply_selection = (self.sessions.station, message, call, time.monotonic() + 4)
+                self.notify("Waiting for radio · " + call)
             else:
                 self.follow_decodes()
 
@@ -1369,6 +1411,7 @@ class DesktopApp(DesktopLog):
     def save_digital(self, notify=True):
         settings = load_settings()
         settings.update({key: var.get() for key, var in self.digital_vars.items()})
+        set_worked_window(settings, self.worked_window.get())
         validate_digital(settings)
         save_settings(settings)
         if notify:
@@ -1489,8 +1532,15 @@ class DesktopApp(DesktopLog):
         self.label(display_options, "Decode visibility", style="Muted.TLabel").pack(
             anchor="w", pady=(0, 12)
         )
+        self.label(display_options, "Hide worked stations on this band and mode").pack(anchor="w")
+        self.worked_window = tk.StringVar(value=worked_window(settings))
+        window = ttk.Combobox(
+            display_options, state="readonly", textvariable=self.worked_window,
+            values=WORKED_WINDOWS, width=18,
+        )
+        window.pack(anchor="w", pady=(5, 8))
+        window.bind("<<ComboboxSelected>>", lambda _: self.safe(lambda: self.save_digital(False)))
         for key, label in (
-            ("hide_worked", "Hide previous contacts on this band/mode"),
             ("show_all_decodes", "Show all decodes"),
             ("auto_indefinite", "Auto CQ indefinitely"),
         ):
@@ -2002,11 +2052,7 @@ class DesktopApp(DesktopLog):
         if not s.decoder:
             return
         if getattr(s.rx, "native", False) is True and hasattr(self, "native_strip"):
-            selected = getattr(self, "reply_selection", None)
-            if selected is not None and not s.rx.pending:
-                if s.rx.owned and not s.rx.radio_state.get("tx_fault") and self.selected_decode() is selected:
-                    self.follow_decodes()
-                self.reply_selection = None
+            self.check_reply()
             from PIL import ImageTk
             self.native_strip.configure(cursor="arrow" if s.rx.sending else "crosshair")
             image = s.rx.strip(max(320, self.native_strip.winfo_width()), 66)
@@ -2028,7 +2074,9 @@ class DesktopApp(DesktopLog):
             settings = load_settings()
             own = settings["callsign"]
             for i, m in enumerate(messages):
-                iid = "d" + hashlib.sha1(repr(m.key).encode()).hexdigest()
+                # Distinct firmware rows can have identical displayed fields.
+                iid = ("r" + str(id(m)) if getattr(s.rx, "native", False) is True
+                       else "d" + hashlib.sha1(repr(m.key).encode()).hexdigest())
                 wanted.append(iid)
                 new[iid] = m
                 tag = (
@@ -2066,7 +2114,7 @@ class DesktopApp(DesktopLog):
             for i, iid in enumerate(wanted):
                 self.decode_tree.move(iid, "", i)
             self.decode_rows = new
-            if selected and selected[0] in new:
+            if selected and selected[0] in new and self.decode_tree.selection() != selected:
                 self.decode_tree.selection_set(selected[0])
             if following and wanted:
                 self.decode_tree.see(wanted[-1])

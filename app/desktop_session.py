@@ -292,6 +292,8 @@ class Sessions:
             if settings.get("hide_worked")
             else ()
         )
+        if settings.get("worked_24h") and getattr(self.rx, "native", False) is True:
+            worked = self.rx.visible_worked(band, settings, worked)
         if self.station.qso_revision != self.qso_revision:
             self.qso_revision = self.station.qso_revision
             if isinstance(self.station.saved_qso, dict):

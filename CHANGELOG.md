@@ -1,3 +1,13 @@
+# x6x00zero 0.4.13
+
+Add a rolling 24-hour worked-station filter for the current FT8 or FT4 band and mode. Preserve the previous Off and All time options. Refresh old provider history with Sync Log to include timestamps. Include dated QSOs from the radio log.
+
+# x6x00zero 0.4.12 (local preview)
+
+Use the highlighted live decode for manual contacts. Show the selected
+station and wait for the radio to confirm its destination before following
+new rows. An expired selection no longer disables the next valid call.
+
 # x6x00zero 0.4.11
 
 Confirm Hold Freq and the selected TX offset on the radio. Keep that offset during Auto CQ fallback calls.

@@ -1361,6 +1361,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
     from ft8 import History
     BANDS = spec.bands
     from ft8log import (
+        WORKED_WINDOWS, worked_window, set_worked_window,
         Logbook,
         load_settings,
         save_settings,
@@ -1427,7 +1428,7 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
             ("Call sign", "callsign"),
             ("Grid / region", "grid"),
             ("QSO beep", "qso_beep"),
-            ("Hide worked band/mode", "hide_worked"),
+            ("Hide worked band/mode", "worked_window"),
             ("Sync Log", "sync_log"),
             ("Show all decodes", "show_all_decodes"),
             ("CQ calls per round", "auto_cq_count"),
@@ -1540,6 +1541,8 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                 map_reports.add_decodes(messages, dial, mode)
             current_band = next((name for name, hz in bands if hz == dial), "")
             worked = logbook.worked_calls(current_band, settings) if settings.get("hide_worked") else ()
+            if settings.get("hide_worked") and settings.get("worked_24h"):
+                worked = rx.visible_worked(current_band, settings, worked)
             history.update(messages, settings["callsign"], worked, getattr(station, "current_partner", ""), show_all=settings.get("show_all_decodes", False))
             if (
                 held is not None
@@ -1628,6 +1631,9 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                     else:
                         items = []
                         for label, key in fields[panel]:
+                            if key == "worked_window":
+                                items.append(label + ": " + worked_window(settings))
+                                continue
                             if key in ("save", "sync_log"):
                                 items.append(label)
                                 continue
@@ -1994,6 +2000,10 @@ def ft8_ui(lcd, keyboard, mode="FT8"):
                                     editing = True
                             elif field in ("callsign", "grid"):
                                 notify("Set call and grid on radio")
+                            elif field == "worked_window":
+                                index = WORKED_WINDOWS.index(worked_window(settings))
+                                set_worked_window(settings, WORKED_WINDOWS[(index + 1) % len(WORKED_WINDOWS)])
+                                save_settings(settings)
                             elif field == "sync_log":
                                 show_panel("sync")
                             elif isinstance(settings[field], bool):

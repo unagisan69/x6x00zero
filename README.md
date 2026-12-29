@@ -80,6 +80,10 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   (default four). Lower radio limits can end a stage earlier.
   Use **Stop Auto CQ** or the app’s Stop shortcut to cancel a session,
   including between rounds when the radio may already show TX off.
+- Highlight a recent CQ or a message to your callsign, then click **Call Selected**
+  or **Reply / continue**. The desktop shows the selected station and keeps
+  the highlight until the radio confirms the destination. Selecting a row
+  alone never starts TX. Choose a newer row if one expires.
 - Use **Reply / continue** on a recent message addressed to you to take
   over from Auto CQ in receive. This ends automatic rounds. If a station
   repeats its R-report in the receive window after your RR73, Auto CQ
@@ -138,3 +142,13 @@ vendor and docs. Legacy protocol fixtures in tests are excluded from packages.
 
 Live validation used an X6100 for audio, waterfall and FT8 reception.
 X6200 compatibility uses the shared firmware protocol and awaits hardware testing.
+
+## Worked-station filter
+
+In **Settings → FT8 / FT4**, choose **Last 24 hours** under **Hide worked stations on this band and mode**. On Cardputer, open digital Settings and press Enter on **Hide worked band/mode** to cycle through **Off**, **Last 24 hours** and **All time**. Existing preferences carry over.
+
+The rolling window matches the transmitting callsign, band and mode. A 20 m FT8 contact leaves that station visible on 40 m FT8 and 20 m FT4. Calls reappear 24 hours after the latest logged QSO, including across midnight. Direct calls to you, local TX and retained exchanges stay visible. Auto CQ skips filtered CQ targets while still answering direct callers.
+
+Local logs are indexed automatically. Use **Sync Log** once to refresh older Wavelog or QRZ history with timestamps. Undated entries count only for **All time**.
+
+The 24-hour filter also reads the paired radio’s OpenX6X00 log in the background. It uses dated QSOs, never the firmware’s undated worked flag. Radio contacts stay on the radio and do not enter local upload queues.

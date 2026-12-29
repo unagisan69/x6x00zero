@@ -62,13 +62,42 @@ class RadioLog:
         self.next_read = 0
         self.loading = False
 
-    def refresh(self, force=False):
+        self._worked_key = None
+
+    def recent_calls(self, band, mode, own, now):
+        """Cache only matching, dated QSOs until the next 24-hour boundary."""
+        from ft8history import DAY, normal_call
+
+        rows = self.rows
+        key = (band, mode, own)
+        if (self._worked_key != key or self._worked_rows is not rows
+                or not self._worked_at <= now < self._expires):
+            calls = set()
+            self._worked_at, self._expires = now, float("inf")
+            for qso in rows:
+                if (str(qso["band"]).lower() != band
+                        or str(qso["mode"]).upper() != mode
+                        or (own and qso["own_call"] and normal_call(qso["own_call"]) != own)):
+                    continue
+                stamp = qso["end"]
+                if stamp > now:
+                    self._expires = min(self._expires, stamp)
+                elif now - stamp < DAY:
+                    calls.add(normal_call(qso["call"]))
+                    self._expires = min(self._expires, stamp + DAY)
+            calls.discard("")
+            self._worked_rows = rows
+            self._worked_key = key
+            self._calls = frozenset(calls)
+        return self._calls
+
+    def refresh(self, force=False, host=None):
         from profiles import ProfileStore
 
         now = time.monotonic()
-        if not force and now < self.next_read:
+        if not force and now < self.next_read and (host is None or host == self.host):
             return
-        host = ProfileStore().config()["Host"]
+        host = host or ProfileStore().config()["Host"]
         if host != self.host:
             self.host = host
             self.rows = []
