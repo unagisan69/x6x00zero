@@ -1,3 +1,10 @@
+# x6x00zero 0.4.14
+
+- On macOS and Linux, FT8 and FT4 now have a shorter waterfall, separate RX and TX markers, searchable band activity and hover tips. New decodes scroll into view without changing your manual selection.
+- Selected Station follows the live exchange and shows grid, distance and bearing when available. Call CQ and Auto CQ sit side by side. Use Stop Auto CQ to end automatic calling.
+- With QRZ enabled, x6x00zero queues new FT8 and FT4 contacts from this client's exchanges after matching the radio's log confirmation to a unique record. OpenX6X00 still handles Wavelog. Browsing the radio log does not upload past contacts.
+- Use radio repeat timing and RF meter evidence to distinguish a late start from an early cutoff. Unverified short transmissions still trigger Stop. The latest short-TX diagnostic excludes callsigns and message text.
+
 # x6x00zero 0.4.13
 
 Add a rolling 24-hour worked-station filter for the current FT8 or FT4 band and mode. Preserve the previous Off and All time options. Refresh old provider history with Sync Log to include timestamps. Include dated QSOs from the radio log.

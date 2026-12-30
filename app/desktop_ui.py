@@ -37,6 +37,7 @@ from voice import capture_devices
 
 from desktop_theme import BG, PANEL, CARD, TEXT, MUTED, GREEN, RED
 from desktop_log import DesktopLog
+from desktop_workspace import DesktopWorkspace, HINTS
 
 
 def fresh_meter(state, name, now):
@@ -138,7 +139,9 @@ class Spectrum:
         return True
 
 
-class DesktopApp(DesktopLog):
+class DesktopApp(DesktopWorkspace, DesktopLog):
+    remote = True
+
     def __init__(self, app, fullscreen=False, *, book=None, sessions=None):
         import tkinter as tk
         from tkinter import ttk, messagebox
@@ -367,51 +370,16 @@ class DesktopApp(DesktopLog):
         self.root.option_add("*TCombobox*Listbox.selectBackground", GREEN)
         self.root.option_add("*TCombobox*Listbox.selectForeground", BG)
         self.root.option_add("*TCombobox*Listbox.selectBorderWidth", 0)
-        self.header = ttk.Frame(self.root, padding=(16, 10))
-        self.header.pack(fill="x")
-        ttk.Label(
-            self.header,
-            text="x6x00zero",
-            font=(("Helvetica Neue" if is_macos() else "DejaVu Sans"), 17, "bold"),
-        ).pack(side="left")
-        self.version_button = ttk.Button(
-            self.header,
-            text=app["VERSION"] + " · Updates",
-            command=self.show_updates,
-        )
-        self.version_button.pack(side="left", padx=12)
-        self.global_stop = ttk.Button(
-            self.header,
-            text="■ Stop TX",
-            style="Danger.TButton",
-            command=lambda: self.safe(self.sessions.stop_tx),
-        )
-        self.global_stop.pack(side='right', padx=6)
-        self.session_label = ttk.Label(
-            self.header, text="No radio session", style="Muted.TLabel"
-        )
-        self.session_label.pack(side="right", padx=18)
-        footer = ttk.Frame(self.root, padding=(16, 7))
-        footer.pack(side="bottom", fill="x")
-        self.notice = ttk.Label(
-            footer,
-            text="Ctrl+1–7 tabs · Ctrl+Space stop TX · Ctrl+Q quit",
-            style="Muted.TLabel",
-        )
-        self.notice.pack(side="left")
-        self.state_label = ttk.Label(footer, text="Ready", style="Muted.TLabel")
-        self.state_label.pack(side="right")
+        self.build_chrome()
         self.style.layout("Pages.TNotebook", [("Notebook.client", {"sticky": "nswe"})])
         self.style.layout("Pages.TNotebook.Tab", [])
         self.style.configure("Pages.TNotebook.Tab", padding=0, borderwidth=0)
         self.workspace = ttk.Frame(self.root)
         self.workspace.pack(fill="both", expand=True)
-        self.nav = ttk.Frame(self.workspace, padding=(12, 8))
-        self.nav.pack(side="left", fill="y")
         self.nav_items = {}
         self.ft8_alert = False
         self.tabs = ttk.Notebook(self.workspace, style="Pages.TNotebook")
-        self.tabs.pack(side="left", fill="both", expand=True, padx=(0, 12))
+        self.tabs.pack(fill="both", expand=True)
         self.frames = {}
         for key, title in (
             ("radio", "Radio"),
@@ -422,19 +390,19 @@ class DesktopApp(DesktopLog):
             ("log", "Log"),
             ("settings", "Settings"),
         ):
-            frame = ttk.Frame(self.tabs, padding=12)
+            frame = ttk.Frame(self.tabs, padding=(14,8))
             self.frames[key] = frame
             self.tabs.add(frame, text=title)
             item = tk.Canvas(
-                self.nav,
-                width=round(138 * self.nav_scale),
-                height=round(42 * self.nav_scale),
+                self.tools if key == "settings" else self.nav,
+                width=38 if key == "settings" else (82 if key == "radio" else 72),
+                height=38,
                 background=BG,
                 highlightthickness=0,
                 takefocus=True,
                 cursor="hand2",
             )
-            item.pack(fill="x", pady=(0, 9))
+            item.pack(side="left", padx=1)
             item.tab_key = key
             item.bind(
                 "<Button-1>", lambda _, key=key: self.tabs.select(self.frames[key])
@@ -454,6 +422,7 @@ class DesktopApp(DesktopLog):
         self.root.bind_class(self.tag, "<KeyPress>", self.key_press)
         self.root.bind_class(self.tag, "<KeyRelease>", self.key_release)
         self.decorate(self.root)
+        self.install_help()
         self.root.bind("<FocusOut>", lambda _: self.root.after_idle(self.check_focus))
         self.next_tick = self.root.after(80, self.tick)
         self.radio_canvas.focus_set()
@@ -606,46 +575,14 @@ class DesktopApp(DesktopLog):
             return
         canvas.render_key = render_key
         canvas.delete("all")
-        fill = "#17362e" if selected else ("#1c2c36" if hover else "#111e27")
-        edge = (
-            GREEN
-            if selected
-            else ("#657e89" if str(canvas) == self.focus_path() else fill)
-        )
-        # Rounded native vector pill; text stays at system resolution.
+        fill = self.tint if selected else (CARD if hover else BG)
+        w = int(canvas.cget("width")) - 1
         canvas.create_polygon(
-            14,
-            2,
-            124,
-            2,
-            136,
-            2,
-            136,
-            14,
-            136,
-            28,
-            136,
-            40,
-            124,
-            40,
-            14,
-            40,
-            2,
-            40,
-            2,
-            28,
-            2,
-            14,
-            2,
-            2,
-            smooth=True,
-            splinesteps=24,
-            fill=fill,
-            outline=edge,
-            width=1,
+            9,1,w-9,1,w,1,w,10,w,28,w,37,w-9,37,9,37,1,37,1,28,1,10,1,1,
+            smooth=True, fill=fill, outline=MUTED if str(canvas)==self.focus_path() else fill
         )
-        color = GREEN if selected else TEXT
-        x, y = 22, 21
+        color = GREEN if selected else (TEXT if hover else MUTED)
+        x, y = 18, 19
         if key == "radio":
             canvas.create_oval(x - 6, y - 6, x + 6, y + 6, outline=color, width=2)
             canvas.create_oval(x - 2, y - 2, x + 2, y + 2, fill=color, outline="")
@@ -668,41 +605,12 @@ class DesktopApp(DesktopLog):
             for dy in (-4, 0, 4):
                 canvas.create_line(x - 4, y + dy, x + 3, y + dy, fill=color)
         else:
-            canvas.create_oval(x - 7, y - 7, x + 7, y + 7, outline=color, width=2)
-            canvas.create_oval(x - 2, y - 2, x + 2, y + 2, outline=color)
-            for dx, dy in ((0, -10), (0, 10), (-10, 0), (10, 0)):
-                canvas.create_line(
-                    x + dx * 0.65, y + dy * 0.65, x + dx, y + dy, fill=color, width=2
-                )
-        canvas.create_text(
-            42,
-            21,
-            text={
-                "radio": "Radio",
-                "cw": "CW",
-                "ft8": "FT8",
-                "ft4": "FT4",
-                "map": "Map",
-                "log": "Log",
-                "settings": "Settings",
-            }[key],
-            anchor="w",
-            fill=color,
-            font=(
-                ("Helvetica Neue" if is_macos() else "DejaVu Sans"),
-                11,
-                "bold" if selected else "normal",
-            ),
-        )
-        if (
-            key in ("ft8", "ft4")
-            and self.ft8_alert
-            and key.upper() == getattr(self.sessions, "digital_mode", "FT8")
-        ):
-            canvas.create_oval(117, 17, 125, 25, fill="#ff656f", outline="")
-
-        # Canvas.scale moves text anchors while preserving native font sizes.
-        canvas.scale("all", 0, 0, self.nav_scale, self.nav_scale)
+            canvas.create_image(x + 1, y, image=self.gear_icon(color))
+        if key != "settings":
+            canvas.create_text(33, 19, text=key.upper() if key in ("cw", "ft8", "ft4") else key.title(),
+                               anchor="w", fill=color, font=(("Helvetica Neue" if is_macos() else "DejaVu Sans"), -13, "bold"))
+        if key in ("ft8", "ft4") and self.ft8_alert and key.upper() == getattr(self.sessions, "digital_mode", "FT8"):
+            canvas.create_oval(w-9, 5, w-3, 11, fill=RED, outline="")
 
     def refresh_tabs(self):
         rx = self.sessions.rx
@@ -1135,84 +1043,6 @@ class DesktopApp(DesktopLog):
         if desktop_pair(host, port, self.root):
             self.notify("Paired with " + host)
 
-    def build_ft8(self):
-        tk, ttk = self.tk, self.ttk
-        self.digital_panel = frame = ttk.Frame(self.workspace)
-        frame.pack(in_=self.frames["ft8"], fill="both", expand=True)
-        bar = ttk.Frame(frame)
-        bar.pack(fill="x", pady=(0, 10))
-        self.ft8_connect = self.button(
-            bar, "Connect FT8", lambda: self.connect("ft8"), style="Accent.TButton"
-        )
-        self.ft8_connect.pack(side="left")
-        self.ft8_band = tk.StringVar(value="40m")
-        self.ft8_bands = ttk.Combobox(
-            bar,
-            textvariable=self.ft8_band,
-            values=[name for name, _ in self.sessions.bands()],
-            state="readonly",
-            width=8,
-        )
-        self.ft8_bands.pack(side="left", padx=10)
-        self.ft8_bands.bind(
-            "<<ComboboxSelected>>", lambda _: self.safe(self.change_ft8_band)
-        )
-        self.automation_buttons = {}
-        auto = self.button(bar, "Auto CQ", lambda: self.ft8_action("auto_cq"))
-        auto.pack(side="left", padx=3)
-        self.automation_buttons["auto_cq"] = (auto, "Auto CQ")
-        self.digital_tx_buttons = []
-        for label, action in (("Call CQ", "cq"), ("Tune antenna (RF)", "tuner")):
-            button = self.button(bar, label, lambda a=action: self.ft8_action(a))
-            button.pack(side="left", padx=3)
-            self.digital_tx_buttons.append(button)
-        self.style.configure(
-            "ActiveMode.TButton", background="#285c43", foreground="#e0ffe9"
-        )
-        self.style.configure(
-            "RecoveryMode.TButton", background="#715522", foreground="#fff0bd"
-        )
-        self.ft8_info = self.label(
-            frame,
-            "Pair Remote in Settings · Radio. The radio controls digital timing and repeats.",
-            style="Muted.TLabel",
-        )
-        self.ft8_info.pack(fill="x", pady=(0, 8))
-        self.native_strip = tk.Label(frame, borderwidth=0, highlightthickness=0)
-        self.native_strip.pack(fill="x")
-        self.native_strip.bind("<Button-1>", self.change_offset)
-        self.decode_tree = self.table(
-            frame,
-            ("utc", "hz", "message", "snr", "country"),
-            ("UTC", "Audio Hz", "Message", "dB", "Country / state"),
-            (85, 85, 510, 55, 170),
-        )
-        self.decode_tree.tag_configure(
-            "own", background="#e6cc73", foreground="#132b43"
-        )
-        self.decode_tree.tag_configure("tx", background="#152a38", foreground="#8ba6b5")
-        self.decode_tree.tag_configure(
-            "activation", background="#174d36", foreground="#a4eed0"
-        )
-        self.decode_tree.tag_configure("alternate", background="#14232d")
-        self.decode_tree.bind("<<TreeviewSelect>>", self.show_decode_target)
-        self.decode_tree.bind("<Down>", self.decode_down)
-        self.decode_tree.bind("<Up>", self.decode_up)
-        self.decode_tree.bind("<Control-End>", lambda _: self.follow_decodes())
-        footer = ttk.Frame(frame)
-        footer.pack(fill="x", pady=(8, 0))
-        for label, action in (("Call Selected", "call_selected"), ("Reply / continue", "reply")):
-            button = self.button(footer, label, lambda a=action: self.ft8_action(a))
-            button.pack(side="left", padx=3)
-            self.digital_tx_buttons.append(button)
-        self.button(footer, "Record QSO", self.record_decode).pack(
-            side="left", padx=6
-        )
-        self.button(footer, "Follow newest", self.follow_decodes).pack(side="left")
-        self.button(footer, "Clear warning", lambda: self.ft8_action("clear_fault")).pack(side="right")
-        self.ft8_progress = ttk.Progressbar(frame, maximum=1)
-        self.ft8_progress.pack(fill="x", pady=(9, 0))
-
     def table(self, parent, columns, titles, widths):
         box = self.ttk.Frame(parent)
         box.pack(fill="both", expand=True)
@@ -1371,6 +1201,7 @@ class DesktopApp(DesktopLog):
         )
         switch.pack(side="left", padx=(0, 10))
         label = self.label(frame, text)
+        switch.option_hint = label.option_hint = HINTS.get(text, text)
         label.pack(side="left")
 
         def draw(*_):
@@ -2053,21 +1884,11 @@ class DesktopApp(DesktopLog):
             return
         if getattr(s.rx, "native", False) is True and hasattr(self, "native_strip"):
             self.check_reply()
-            from PIL import ImageTk
-            self.native_strip.configure(cursor="arrow" if s.rx.sending else "crosshair")
-            image = s.rx.strip(max(320, self.native_strip.winfo_width()), 66)
-            if image:
-                self.native_strip.image = ImageTk.PhotoImage(image)
-                self.native_strip.configure(image=self.native_strip.image)
-            else:
-                self.native_strip.configure(image="")
-        messages = s.history.messages
+        messages = self.filtered_rows(s.history.messages)
         key = tuple((m.key, m.snr, id(m)) for m in messages)
         if key != self.last_decodes:
             self.last_decodes = key
             selected = self.decode_tree.selection()
-            # A selected row can survive scrolling back to the bottom.
-            following = not self.decode_rows or self.decode_tree.yview()[1] >= 0.99999
             position = self.decode_tree.yview()[0]
             wanted = []
             new = {}
@@ -2088,7 +1909,7 @@ class DesktopApp(DesktopLog):
                         else (
                             "activation"
                             if activation_cq(m)
-                            else ("alternate" if i % 2 else "")
+                            else ("cq" if m.text.startswith("CQ ") else ("alternate" if i % 2 else ""))
                         )
                     )
                 )
@@ -2113,14 +1934,7 @@ class DesktopApp(DesktopLog):
                     self.decode_tree.delete(iid)
             for i, iid in enumerate(wanted):
                 self.decode_tree.move(iid, "", i)
-            self.decode_rows = new
-            if selected and selected[0] in new and self.decode_tree.selection() != selected:
-                self.decode_tree.selection_set(selected[0])
-            if following and wanted:
-                self.decode_tree.see(wanted[-1])
-                self.decode_tree.yview_moveto(1.0)
-            else:
-                self.decode_tree.yview_moveto(position)
+            self.finish_decode_update(wanted, new, selected, position)
         _, status, progress = s.decoder.snapshot()
         self.ft8_progress.configure(
             value=progress,
@@ -2153,7 +1967,9 @@ class DesktopApp(DesktopLog):
             active = action == active_action
             if active and action == "auto_cq":
                 rounds = getattr(s.station, "rounds", None)
-                label = "Stop Auto CQ" + (f" ({len(rounds.queue)})" if rounds and rounds.queue else "")
+                label = "Stop Auto CQ"
+                if rounds and rounds.queue:
+                    info += f"  ·  {len(rounds.queue)} queued"
             button.configure(
                 state="disabled" if blocked and not active else "normal",
                 text=(("⟳ " if recovering else "● ") if active else "") + label,
@@ -2166,6 +1982,7 @@ class DesktopApp(DesktopLog):
         if s.rx.radio_state.get("telemetry_wait") and not recovering:
             info += "  ·  Waiting for meter replies"
         self.ft8_info.configure(text=info)
+        self.render_digital(progress)
         if s.dial:
             name = next((name for name, hz in s.bands() if hz == s.dial), "")
             if name:
@@ -2252,6 +2069,7 @@ class DesktopApp(DesktopLog):
             else:
                 label = "No radio session · " + self.store.active()["name"]
             self.session_label.configure(text=label)
+            self.chrome_tick()
             self.radio_connect.configure(
                 text="Disconnect" if s.mode == "radio" else "Connect Radio",
                 state="disabled" if s.switching else "normal",

@@ -1316,3 +1316,58 @@ class RemoteTests(unittest.TestCase):
             self.assertEqual(
                 token_path("test.local", 50002).stat().st_mode & 0o777, 0o600
             )
+
+
+class PanelTimingAndLog(unittest.TestCase):
+    def setUp(self):
+        self.fixture = RemoteTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.auto_start()
+        self.rx = self.fixture.rx
+        self.update = self.fixture.update
+
+    def test_partner_and_fresh_owned_receipt_only(self):
+        self.assertEqual(self.rx.current_partner, "")
+        self.rx.host = "test.invalid"
+        self.rx.book = Mock()
+        self.update(next="W1AW K1ABC RR73", sending=1)
+        self.assertEqual(self.rx.current_partner, "W1AW")
+        self.rx.tone_start -= 13
+        self.update(sending=0, logged="W1AW", logged_s=0)
+        self.update(logged_s=1)
+        self.rx.book.radio_saved.assert_called_once()
+        self.assertEqual(
+            self.rx.book.radio_saved.call_args.args[:6],
+            ("test.invalid", "K1ABC", "W1AW", "40m", "FT8", 7074000),
+        )
+        self.update(tx=0, cq=0, logged="W2ABC", logged_s=0)
+        self.assertEqual(self.rx.current_partner, "")
+        self.rx.book.radio_saved.assert_called_once()
+
+    def repeat(self, countdown, power=4, repeats=2):
+        start = time.monotonic()
+        with patch("native_remote.time.monotonic", return_value=start):
+            self.update(sending=1, rep=3)
+        with patch("native_remote.time.monotonic", return_value=start + 10.9):
+            self.rx.receive(f"t {power} 1.2 0")
+        with patch("native_remote.time.monotonic", return_value=start + 11.1):
+            self.update(sending=0, rep=repeats, **{"in": countdown})
+            self.fixture.tick()
+
+    def test_11s_late_start_confirmed_by_same_slot_parity_and_rf(self):
+        self.repeat(16860)
+        self.assertTrue(self.rx.auto_active)
+        self.assertEqual(self.rx.rounds.count, 1)
+
+    def test_11s_early_end_is_stopped(self):
+        self.repeat(18400)
+        self.fixture.ws.send.assert_called_with("ft8 stop")
+
+    def test_11s_no_rf_is_stopped(self):
+        self.repeat(16860, power=0)
+        self.fixture.ws.send.assert_called_with("ft8 stop")
+
+    def test_11s_without_confirmed_repeat_is_stopped(self):
+        self.repeat(16860, repeats=3)
+        self.fixture.ws.send.assert_called_with("ft8 stop")

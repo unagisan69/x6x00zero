@@ -164,8 +164,8 @@ class ContactSync:
         account = account_id(service, settings)
         with self.book.db() as db:
             db.execute(
-                "INSERT INTO deliveries SELECT id,?,'pending','' FROM qsos WHERE upper(json_extract(payload,'$.own_call'))=? AND id NOT IN (SELECT id FROM contact_sync_presence WHERE account=?) ON CONFLICT(id,service) DO UPDATE SET state='pending',error=''",
-                (service, settings["callsign"].upper(), account),
+                "INSERT INTO deliveries SELECT id,?,'pending','' FROM qsos WHERE upper(json_extract(payload,'$.own_call'))=? AND (? != 'wavelog' OR COALESCE(json_extract(payload,'$.source'),'') != 'radio') AND id NOT IN (SELECT id FROM contact_sync_presence WHERE account=?) ON CONFLICT(id,service) DO UPDATE SET state='pending',error=''",
+                (service, settings["callsign"].upper(), service, account),
             )
             pending_ids = db.execute(
                 "SELECT id FROM deliveries WHERE service=? AND state='pending' AND id IN (SELECT id FROM qsos WHERE upper(json_extract(payload,'$.own_call'))=?)",

@@ -294,7 +294,7 @@ class RemoteDigital:
 
     native = True
     recovering = tx_enabled = False
-    current_partner = saved_qso = scope = None
+    saved_qso = scope = None
     qso_revision = session_revision = 0
     clock_status = "Radio clock"
     sequence = SimpleNamespace(enabled=False)
@@ -342,6 +342,8 @@ class RemoteDigital:
         self.offset = None
         self.latest_id = 0
         self.last_log_event = None
+        self.last_directed_tx = None
+        self.tone_message = self.tone_repeats = None
         self.worked = set()
         from radio_log import RadioLog
         self.filter_log = RadioLog()
@@ -381,6 +383,66 @@ class RemoteDigital:
         self.radio_state["tuner"] = 2
         self.status = self.atu.status
         return True
+
+    @property
+    def current_partner(self):
+        """Use the radio's armed destination, never a disarmed suggestion."""
+        f = self.ft
+        if not (f.get("tx") or f.get("sending")) or self.stop_due:
+            return ""
+        parts = f.get("next", "").split()
+        if parts:
+            return parts[0].strip("<>") if len(parts) >= 2 and parts[0] != "CQ" else ""
+        rounds = self.rounds
+        return rounds.partner if rounds and f.get("qso") else ""
+
+    def short_tx(self, now, elapsed, frame):
+        # Save timing evidence without recording the message or either callsign.
+        due = self.slot_due
+        end = (
+            due + self.spec.tx_offset + self.spec.duration if due is not None else None
+        )
+
+        def delta(a, b):
+            return (
+                round(a - b, 3)
+                if a is not None and b is not None and math.isfinite(a - b)
+                else None
+            )
+
+        detail = dict(
+            utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            mode=self.spec.name,
+            duration_s=round(elapsed, 3),
+            start_after_slot_s=delta(self.tone_start, due),
+            stop_vs_expected_end_s=delta(now, end),
+            last_rf_vs_expected_end_s=delta(self.last_rf, end),
+            rf_age_s=delta(now, self.last_rf),
+            meter_age_s=delta(now, self.meter),
+            max_loop_gap_s=round(self.loop_gap, 3),
+            armed=bool(frame.get("tx")),
+            automatic=self.rounds is not None,
+            control=self.control,
+            may_tx=self.may_tx,
+        )
+        why = (
+            "no RF confirmed"
+            if self.last_rf is None
+            else (
+                "slot unverified"
+                if due is None
+                else (
+                    "RF not confirmed at end"
+                    if self.last_rf < end - 0.5
+                    else "check radio"
+                )
+            )
+        )
+        self.fault(f"Short TX {elapsed:.1f}s · {why}")
+        if self.host:
+            threading.Thread(
+                target=save_diagnostic, args=("last-short-tx.json", detail), daemon=True
+            ).start()
 
     @property
     def auto_active(self):
@@ -640,24 +702,77 @@ class RemoteDigital:
                         own = radio_identity.station_for(self.host).get("callsign", "")
                         self.logged_times[band, own, call] = time.time() - age
                         self.filter_log.next_read = 0
+                        # Do not upload observer notifications or a prior session's log.
+                        if (
+                            self.book
+                            and self.host
+                            and self.control
+                            and not self.monitor_only
+                            and own
+                            and band
+                            and self.last_directed_tx
+                        ):
+                            partner, dial, when = self.last_directed_tx
+                            if (
+                                dial == self.frequency
+                                and call.strip("<>") == partner
+                                and 0 <= now - when <= 3 * self.spec.period
+                            ):
+                                self.book.radio_saved(
+                                    self.host,
+                                    own,
+                                    partner,
+                                    band,
+                                    self.spec.name,
+                                    dial,
+                                    time.time() - age,
+                                )
+                                self.last_directed_tx = None
             complete = False
             # Remote's "in" is milliseconds to the upcoming slot. Zero can
-            # also mean the slot is already underway. Keep the last positive
+            # also mean the slot is underway. Keep the least delayed positive
             # countdown for this exact message, never the host's wall clock.
             if self.owned and not f["sending"] and self.tone_start is None:
                 if not f["tx"] or not f.get("next") or f["next"] != self.ft.get("next"):
                     self.slot_due = None
                 remaining = f.get("in", -1)
                 if f["tx"] and f.get("next") and 0 < remaining <= 3000:
-                    self.slot_due = now + remaining / 1000
+                    # A delayed final panel frame must not push a known slot later.
+                    due = now + remaining / 1000
+                    if self.slot_due is None or abs(self.slot_due - due) > 0.5:
+                        self.slot_due = due
+                    else:
+                        self.slot_due = min(self.slot_due, due)
             if self.owned and f["sending"] and not self.ft.get("sending"):
                 self.tone_start = now
                 self.last_rf = None
+                parts = f.get("next", "").split()
+                if len(parts) >= 2 and parts[0] != "CQ":
+                    self.last_directed_tx = (parts[0].strip("<>"), self.frequency, now)
+                self.tone_message = f.get("next")
+                self.tone_repeats = f.get("rep")
                 if f.get("next") != self.ft.get("next"):
                     self.slot_due = None
             if self.owned and not f["sending"] and self.tone_start is not None:
                 elapsed = now - self.tone_start
                 complete = elapsed >= self.spec.duration - 1
+                # An immediate response may start after the boundary, with
+                # only in=0 reported. A confirmed repeat of the same message
+                # fixes the previous slot exactly two periods earlier.
+                remaining = f.get("in", -1)
+                if (
+                    not complete
+                    and self.slot_due is None
+                    and f["tx"]
+                    and self.tone_message
+                    and f.get("next") == self.tone_message
+                    and isinstance(self.tone_repeats, int)
+                    and self.tone_repeats > 1
+                    and f.get("rep") == self.tone_repeats - 1
+                    and f.get("slot") == round(self.spec.period * 1000)
+                    and 0 < remaining < 2000 * self.spec.period
+                ):
+                    self.slot_due = now + remaining / 1000 - 2 * self.spec.period
                 # Native tx_worker can trim up to one fifth from the front
                 # of a late slot. Accept only with RF through the expected end.
                 if (
@@ -678,7 +793,7 @@ class RemoteDigital:
                         and not self.radio_state.get("tx_fault")
                     )
                 if not complete and not self.stop_due:
-                    self.fault(f"Short TX {elapsed:.1f}s · check radio")
+                    self.short_tx(now, elapsed, f)
                 self.tone_start = self.slot_due = self.last_rf = None
             if self.rounds and self.rounds.resume is not None:
                 self.rounds.observe(f)
@@ -1466,6 +1581,7 @@ class RemoteDigital:
                         self.monitor_only = True
                         self.rounds = self.pending = self.stop_due = None
                         self.owned = self.opened = False
+                        self.last_directed_tx = None
                         self.started = self.tone_start = None
                         self.slot_due = self.last_rf = None
                         self.radio_state["tx_fault"] = (

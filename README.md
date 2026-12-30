@@ -7,6 +7,8 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
 
 ![Home](docs/images/home.png) ![Live X6100 spectrum](docs/images/waterfall.png)
 
+On macOS and Linux, use **Find** to search band activity and **Worked** to hide previous contacts on this band and mode. New decodes scroll into view. **Selected Station** follows the active exchange. The **Call** button names the station selected for a manual call. **Auto CQ** changes to **Stop Auto CQ** while active. The **•••** menu includes Record selected QSO and Clear warning.
+
 ## Connect
 
 1. Enable Browser Remote on OpenX6X00. Use a trusted private network.
@@ -80,11 +82,11 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   (default four). Lower radio limits can end a stage earlier.
   Use **Stop Auto CQ** or the app’s Stop shortcut to cancel a session,
   including between rounds when the radio may already show TX off.
-- Highlight a recent CQ or a message to your callsign, then click **Call Selected**
-  or **Reply / continue**. The desktop shows the selected station and keeps
+- Highlight a recent CQ or a message to your callsign, then click **Call**
+  or **Reply** on desktop. The desktop shows the selected station and keeps
   the highlight until the radio confirms the destination. Selecting a row
   alone never starts TX. Choose a newer row if one expires.
-- Use **Reply / continue** on a recent message addressed to you to take
+- Use **Reply** (**Reply / continue** on Cardputer) on a recent message addressed to you to take
   over from Auto CQ in receive. This ends automatic rounds. If a station
   repeats its R-report in the receive window after your RR73, Auto CQ
   can answer again within the exchange-attempt limit.
@@ -105,7 +107,7 @@ under GPL-3.0-only. Separate app, profiles, update channel and logbook.
   Never rely on the frontend as the only stop control.
 - Cardputer and desktop use the radio's live row IDs for replies. Replayed
   history during initial connection is ignored. The app displays the radio's
-  log confirmation. Use Record QSO for a separate local record.
+  log confirmation. With QRZ enabled, check the Local log before recording a contact manually.
 - An X6100 running OpenX6X00 v0.3.14 completed a single 5 W FT8 CQ on
   40 m and returned to RX. Its audio watchdog had interrupted an earlier
   attempt. After a restart, pair again if Remote rejects the saved session
@@ -151,4 +153,7 @@ The rolling window matches the transmitting callsign, band and mode. A 20 m FT8 
 
 Local logs are indexed automatically. Use **Sync Log** once to refresh older Wavelog or QRZ history with timestamps. Undated entries count only for **All time**.
 
-The 24-hour filter also reads the paired radio’s OpenX6X00 log in the background. It uses dated QSOs, never the firmware’s undated worked flag. Radio contacts stay on the radio and do not enter local upload queues.
+The 24-hour filter also reads the paired radio’s OpenX6X00 log in the background. It uses dated QSOs, never the firmware’s undated worked flag. Browsing history does not upload contacts. With QRZ enabled and configured, a new
+FT8 or FT4 save from an exchange operated by this client is matched against the radio log
+by both callsigns, time, mode, band and dial. A unique match is copied locally for QRZ.
+Unmatched receipts retry in the background. OpenX6X00 continues to handle Wavelog.

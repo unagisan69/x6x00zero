@@ -1,4 +1,4 @@
-"""Read-only OpenX6X00 log view. Radio records never enter local upload queues."""
+"""Read-only OpenX6X00 log view. Browsing the log never triggers an upload."""
 
 from contextlib import closing
 from datetime import datetime, timezone

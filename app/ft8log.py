@@ -152,7 +152,7 @@ def request(url, data, form=False):
                 "application/x-www-form-urlencoded" if form else "application/json"
             ),
             "Accept": "application/json",
-            "User-Agent": "x6x00zero/0.4.13",
+            "User-Agent": "x6x00zero/0.4.14",
         },
     )
     with urllib.request.urlopen(req, timeout=10) as response:
@@ -276,6 +276,10 @@ class Logbook(LogManagement):
                 BEGIN INSERT OR IGNORE INTO log_numbers(qso_id,number)
                 VALUES(NEW.id, (SELECT coalesce(max(number),0)+1 FROM log_numbers)); END"""
             )
+            db.execute("""CREATE TABLE IF NOT EXISTS radio_receipts (
+                host TEXT, own TEXT, call TEXT, band TEXT, mode TEXT, dial INTEGER,
+                stamp INTEGER, account TEXT,
+                PRIMARY KEY(host,own,call,band,mode,dial,stamp,account))""")
         os.chmod(self.path, 0o600)
         from ft8history import WorkedHistory
 
@@ -298,6 +302,104 @@ class Logbook(LogManagement):
                 yield connection
         finally:
             connection.close()
+
+    def radio_saved(self, host, own, call, band, mode, dial, stamp):
+        """Run disk and radio-log I/O away from the Remote timing loop."""
+
+        def enqueue():
+            try:
+                settings = load_settings()
+                if (
+                    not settings["qrz_enabled"]
+                    or not settings["qrz_key"]
+                    or settings["callsign"] != own
+                ):
+                    return
+                from ft8history import account_id
+
+                with self.db() as db:
+                    db.execute(
+                        "INSERT OR IGNORE INTO radio_receipts VALUES (?,?,?,?,?,?,?,?)",
+                        (
+                            host,
+                            own,
+                            call,
+                            band,
+                            mode,
+                            dial,
+                            int(stamp),
+                            account_id("qrz", settings),
+                        ),
+                    )
+                self.wake.set()
+            except (OSError, sqlite3.Error, ValueError):
+                self.status = "QRZ · could not queue radio log lookup"
+
+        threading.Thread(target=enqueue, daemon=True).start()
+
+    def resolve_radio_receipts(self, jobs):
+        """Match confirmed live saves only. Never sweep older radio history."""
+        from ft8history import account_id
+        from radio_log import fetch
+        from http.client import HTTPException
+
+        if not jobs:
+            return
+        settings = load_settings()
+        if not settings["qrz_enabled"] or not settings["qrz_key"]:
+            return
+        from profiles import ProfileStore
+
+        host = ProfileStore().config()["Host"]
+        account = account_id("qrz", settings)
+        jobs = [job for job in jobs if job[0] == host and job[-1] == account]
+        if not jobs:
+            return
+        try:
+            rows, _ = fetch(host)
+        except (OSError, ValueError, TypeError, KeyError, HTTPException):
+            self.status = "QRZ · radio log unavailable, retry pending"
+            return
+        for job in jobs:
+            _, own, call, band, mode, dial, stamp, _ = job
+            candidates = [
+                row
+                for row in rows
+                if row["own_call"] == own
+                and row["call"] == call
+                and row["mode"].upper() == mode
+                and row["band"].lower() == band
+                and row["dial"] == dial
+                and abs(row["start"] - stamp) <= 10
+            ]
+            if len(candidates) != 1:
+                self.status = "QRZ · waiting for matching radio record"
+                continue
+            qso = dict(candidates[0], band=band, mode=mode)
+            # Radio file numbers can be reused when a log is rotated.
+            qso["id"] = f"remote-{own}-{call}-{mode}-{dial}-{int(qso['start'])}"
+            with self.mutation_lock, self.db() as db:
+                found = self.contact_sync.match(db, qso)
+                if not found:
+                    db.execute(
+                        "INSERT INTO qsos VALUES (?,?,?)",
+                        (qso["id"], json.dumps(qso), adif(qso)),
+                    )
+                key = found or qso["id"]
+                result = db.execute(
+                    "INSERT OR IGNORE INTO deliveries VALUES (?,?,?,?)",
+                    (key, "qrz", "pending", ""),
+                )
+                if result.rowcount:
+                    self.contact_sync.bind(db, "qrz", key, settings)
+                db.execute(
+                    "DELETE FROM radio_receipts WHERE host=? AND own=? AND call=? AND band=? AND mode=? AND dial=? AND stamp=? AND account=?",
+                    job,
+                )
+            if result.rowcount:
+                self.wake.set()
+            if not found:
+                self.worked_history.add_local(qso)
 
     def add(self, qso):
         settings = load_settings()
@@ -493,6 +595,9 @@ class Logbook(LogManagement):
             rows = db.execute(
                 "SELECT service,state,count(*) FROM deliveries GROUP BY service,state"
             ).fetchall()
+            waiting = db.execute("SELECT count(*) FROM radio_receipts").fetchone()[0]
+        if waiting:
+            rows.append(("QRZ", "awaiting radio log", waiting))
         return [f"{service}: {count} {state}" for service, state, count in rows] or [
             "No uploads queued"
         ]
@@ -528,9 +633,24 @@ class Logbook(LogManagement):
                         "SELECT d.id,d.service,q.adif,a.account FROM deliveries d JOIN qsos q ON q.id=d.id LEFT JOIN delivery_accounts a ON a.id=d.id AND a.service=d.service WHERE d.state=?",
                         ("pending",),
                     ).fetchall()
+                    receipts = db.execute(
+                        "SELECT * FROM radio_receipts ORDER BY stamp"
+                    ).fetchall()
             except (sqlite3.Error, OSError):
                 self.status = "Local log busy; uploads will retry"
                 continue
+            if receipts:
+                try:
+                    self.resolve_radio_receipts(receipts)
+                except (
+                    OSError,
+                    sqlite3.Error,
+                    TypeError,
+                    ValueError,
+                    AttributeError,
+                    KeyError,
+                ):
+                    self.status = "QRZ · radio lookup will retry"
             for qso_id, service, record, bound_account in pending:
                 with self.mutation_lock:
                     if self.closed.is_set():
