@@ -1241,8 +1241,7 @@ class RemoteDigital:
         # One numbered Remote ping per meter gap. A pong proves the path
         # is responding but can never refresh RF telemetry or extend TX.
         if (
-            self.rounds
-            and self.stop_due is None
+            self.stop_due is None
             and not self.stop.is_set()
             and self.probe_at is None
             and 0.45 <= now - self.meter < 1.25
@@ -1628,12 +1627,13 @@ class RemoteDigital:
         if now - self.sync_since >= 15:
             self.stage = "stream silence" if now - last >= 5 else "sync timeout"
             raise TimeoutError()
-        if (
+        sent_stop = (
             self.stop_due is not None
             and self.control
             and not self.monitor_only
             and now >= self.stop_due
-        ):
+        )
+        if sent_stop:
             ws.send("ft8 stop")
             self.stop_due = now + 1
         self.status = (
@@ -1641,26 +1641,39 @@ class RemoteDigital:
             if self.stop_due is not None
             else "Remote stalled · waiting for live data"
         )
+        # Give Stop the first write on a silent link. Probe on the next
+        # worker pass even if the radio has sent nothing in the meantime.
+        if msg is None and sent_stop:
+            return True
+        # Both the echo and the following meter must arrive within one
+        # freshness window. A delayed backlog can contain both together.
+        if self.sync_at is None or now - self.sync_at >= 2:
+            self.probe_id += 1
+            self.sync_id = self.probe_id
+            self.sync_at = self.last_ping = now
+            ws.send(f"ping {self.sync_id}")
         if msg is None:
             return True
-        # A matching pong comes after the queued backlog. Require a new
-        # meter after that boundary before accepting another user action.
-        if self.sync_id is not None and msg == f"pong {self.sync_id}":
+        if self.sync_id and msg == f"pong {self.sync_id}":
             self.sync_id = 0
             self.meter = -float("inf")
             self.status = "Waiting for fresh radio meter"
             return True
         self.receive(msg)
-        if self.sync_id == 0:
-            if isinstance(msg, str) and msg.startswith(("m ", "t ")):
-                self.sync_since = self.sync_at = self.sync_id = None
-                self.status = self.radio_state.get("tx_fault") or "Remote RX"
-            return True
-        if self.sync_at is None or now - self.sync_at >= 3:
-            self.probe_id += 1
-            self.sync_id = self.probe_id
-            self.sync_at = self.last_ping = now
-            ws.send(f"ping {self.sync_id}")
+        if self.sync_id == 0 and isinstance(msg, str) and msg.startswith(("m ", "t ")):
+            if self.host:
+                detail = dict(
+                    utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    recovery_s=round(now - self.sync_since, 3),
+                    probe_to_meter_s=round(now - self.sync_at, 3),
+                    mode=self.spec.name,
+                    warning=bool(self.radio_state.get("tx_fault")),
+                )
+                threading.Thread(
+                    target=save_diagnostic, args=("last-remote-gap.json", detail), daemon=True
+                ).start()
+            self.sync_since = self.sync_at = self.sync_id = None
+            self.status = self.radio_state.get("tx_fault") or "Remote RX"
         return True
 
     def session(self, host, port):

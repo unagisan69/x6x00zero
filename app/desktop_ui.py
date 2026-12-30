@@ -21,6 +21,7 @@ from ft8log import (
     Logbook,
     load_settings,
     save_settings,
+    save_station_fields,
     validate_digital,
     DIGITAL_LIMITS,
     report_text,
@@ -1319,6 +1320,7 @@ class DesktopApp(DesktopWorkspace, DesktopLog):
         self.refresh_profiles()
         settings = load_settings()
         self.station_vars = {}
+        self.station_display = {}
         fields = (
             ("Call sign", "callsign"),
             ("Maidenhead grid", "grid"),
@@ -1329,7 +1331,8 @@ class DesktopApp(DesktopWorkspace, DesktopLog):
             )
             var = tk.StringVar(value=str(settings[key]))
             self.station_vars[key] = var
-            widget = ttk.Entry(station, textvariable=var, width=32, state="readonly")
+            self.station_display[key] = var.get()
+            widget = ttk.Entry(station, textvariable=var, width=32)
             widget.grid(row=row, column=1, sticky="w", pady=7)
         for row, key, label in ((6, "qso_beep", "QSO saved beep"),):
             var = tk.BooleanVar(value=settings[key])
@@ -1345,7 +1348,7 @@ class DesktopApp(DesktopWorkspace, DesktopLog):
         )
         self.label(
             station,
-            "Set callsign, grid, power and retries on OpenX6X00. Connect to refresh identity. Click the waterfall during RX to move the TX marker.",
+            "Disconnect before changing the grid. Save opens the paired X6100 editor (OpenX6X00 0.3.14). Confirm the radio preview to finish. Callsign edits are app-only. Clear a field to follow the radio.",
             style="Muted.TLabel",
             wraplength=780,
         ).grid(row=9, column=0, columnspan=3, sticky="w")
@@ -1602,10 +1605,34 @@ class DesktopApp(DesktopWorkspace, DesktopLog):
     def save_station(self):
         if self.sessions.armed:
             raise ValueError("Stop TX and tuning before saving station settings")
+        edits = {
+            field: self.station_vars[field].get()
+            for field, previous in self.station_display.items()
+            if self.station_vars[field].get() != previous
+        }
+        grid = edits.get("grid", "").strip().upper()
+        if grid:
+            from station_grid import dialog
+            from ft8log import station_values
+
+            station_values(edits)
+            self.require_disconnected()
+            host, _, port, model = self.app["connection"](self.app["load"]())
+            if model != "X6100":
+                raise ValueError("Set the grid directly on this radio, then clear the app field")
+            if not dialog(self.root, host, port, grid):
+                return
+        save_station_fields(edits, self.station_vars["qso_beep"].get())
+        self.refresh_station(saved=True)
+        self.notify(f"Radio grid verified · {grid}" if grid else "Station settings saved")
+
+    def refresh_station(self, saved=False):
         settings = load_settings()
-        settings["qso_beep"] = self.station_vars["qso_beep"].get()
-        save_settings(settings)
-        self.notify("Station settings saved")
+        for field, previous in self.station_display.items():
+            var = self.station_vars[field]
+            if saved or (var.get() == previous and settings[field] != previous):
+                self.station_display[field] = settings[field]
+                var.set(settings[field])
 
     def copy_diagnostics(self):
         from diagnostics import report
@@ -2011,10 +2038,7 @@ class DesktopApp(DesktopWorkspace, DesktopLog):
             s = self.sessions
             s.tick()
             if self.current() == "settings":
-                settings = load_settings()
-                for field in ("callsign","grid"):
-                    if self.station_vars[field].get() != settings[field]:
-                        self.station_vars[field].set(settings[field])
+                self.refresh_station()
             if time.monotonic() - self.map_ingest_at >= 1:
                 self.map_ingest_at = time.monotonic()
                 if self.map_reports.worker and s.mode == "ft8" and s.decoder:

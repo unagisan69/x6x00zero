@@ -67,3 +67,9 @@ def refresh(host=None):
 
 def station_for(host):
     return _stations.get(host, {})
+
+
+def remember(host, station):
+    """Use the verified readback immediately after saving a station change."""
+    with _lock:
+        _stations[host] = dict(station)

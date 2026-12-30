@@ -51,6 +51,15 @@ On macOS and Linux, use **Find** to search band activity and **Worked** to hide 
   Selecting a TX offset enables Hold Freq on the radio. It stays enabled until
   you change it on the radio. Auto CQ respects Hold even when hunting other CQs.
   Cardputer uses W to toggle the waterfall and Tab for the menu.
+- On a paired X6100 running OpenX6X00 0.3.14 with the English 800×480 layout,
+  desktop **Settings → Station** can change the radio's QTH locator. Exit
+  FT8/FT4, disconnect the desktop session and leave the radio on its home
+  screen. Edit the four- or six-character grid and save. Leave the controls
+  alone while Remote enters it. Confirm only if the preview matches. The
+  app checks the saved grid and callsign through the radio's FT8 page.
+  If interrupted, check the radio for an open editor and verify its saved
+  locator before transmitting. Callsign edits apply only to this app.
+  Clear a field and save to follow the radio again.
 - Set your licensed call, grid, power, retries, Auto and Hold **on the radio**.
   Verify dial, antenna, TX offset, band permissions, time and station identity.
   The app reads the callsign and grid from the radio’s /ft8 page on connection

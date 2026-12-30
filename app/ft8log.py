@@ -25,6 +25,8 @@ def directory():
 
 DEFAULTS = {
     "callsign": "",
+    "callsign_override": False,
+    "grid_override": False,
     "grid": "",
     "tx_hz": "Auto",
     "tx_level": "50",
@@ -51,7 +53,11 @@ DEFAULTS = {
 
 def load_settings():
     from radio_identity import current
-    return {**_local_settings(), **current()}
+    settings = _local_settings()
+    for field, value in current().items():
+        if field == "grid" or not settings.get(field + "_override"):
+            settings[field] = value
+    return settings
 
 
 def _local_settings():
@@ -118,11 +124,47 @@ def validate_station(settings):
         raise ValueError("TX level must be 10–80%")
 
 
+def station_values(edits):
+    """Validate every field before making a radio or disk change."""
+    values = _local_settings()
+    for field, raw in edits.items():
+        value = raw.strip().upper()
+        if field == "callsign":
+            if value and not re.fullmatch(
+                r"(?=.{3,15}$)(?=.*[A-Z])(?=.*[0-9])[A-Z0-9]+(?:/[A-Z0-9]+)*", value
+            ):
+                raise ValueError("Enter a valid callsign or leave it blank")
+        elif field == "grid":
+            if value and not re.fullmatch(r"[A-R]{2}[0-9]{2}(?:[A-X]{2})?", value):
+                raise ValueError("Enter a 4 or 6 character grid or leave it blank")
+        else:
+            raise ValueError("Unknown station field")
+        values[field] = value
+        values[field + "_override"] = bool(value)
+    return values
+
+
+def save_station_fields(edits, beep=None):
+    values = station_values(edits)
+    if beep is not None:
+        values["qso_beep"] = beep
+    _write_settings(values)
+
+
 def save_settings(values):
     from radio_identity import current
-    if current():
-        local = _local_settings()
-        values = {**values, "callsign":local["callsign"], "grid":local["grid"]}
+    local = _local_settings()
+    radio = current()
+    values = dict(values)
+    for field in ("callsign", "grid"):
+        flag = field + "_override"
+        values[flag] = local[flag]
+        if field in radio or local[flag]:
+            values[field] = local[field]
+    _write_settings(values)
+
+
+def _write_settings(values):
     directory().mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(mode="w", dir=directory(), delete=False) as f:
         try:
@@ -152,7 +194,7 @@ def request(url, data, form=False):
                 "application/x-www-form-urlencoded" if form else "application/json"
             ),
             "Accept": "application/json",
-            "User-Agent": "x6x00zero/0.4.14",
+            "User-Agent": "x6x00zero/0.4.17",
         },
     )
     with urllib.request.urlopen(req, timeout=10) as response:

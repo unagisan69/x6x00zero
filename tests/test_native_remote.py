@@ -375,6 +375,39 @@ class RemoteTests(unittest.TestCase):
         with patch("radio_identity.station_for", return_value={}):
             self.assertIn("identity", r.auto_stop_reason(a))
 
+    def test_idle_meter_gap_probes_before_stall(self):
+        r = self.rx
+        r.meter -= 0.6
+        self.tick()
+        self.tick()
+        self.ws.send.assert_called_once_with("ping 1")
+        r.receive("pong 1")
+        self.assertIsNotNone(r.probe_rtt)
+        self.assertGreater(time.monotonic() - r.meter, 0.5)
+
+    def test_silent_link_probes_without_inbound_frames(self):
+        r = self.rx
+        now = time.monotonic()
+        for elapsed in (0, 0.1, 2.1):
+            r.service_gap(self.ws, now + elapsed, now - 2.1, None)
+        self.assertEqual(
+            [c.args[0] for c in self.ws.send.call_args_list], ["ping 1", "ping 2"]
+        )
+        for msg in ("pong 1", "m -92", "pong 2"):
+            r.service_gap(self.ws, now + 2.2, now, msg)
+            self.assertFalse(r.ready)
+        r.service_gap(self.ws, now + 2.3, now, "m -91")
+        self.assertTrue(r.ready)
+
+    def test_delayed_meter_after_echo_requires_another_probe(self):
+        r = self.rx
+        now = time.monotonic()
+        r.service_gap(self.ws, now, now - 2.1, None)
+        r.service_gap(self.ws, now + 0.1, now, "pong 1")
+        r.service_gap(self.ws, now + 2.1, now, "m -81")
+        self.assertFalse(r.ready)
+        self.ws.send.assert_called_with("ping 2")
+
     def test_stall_retains_socket_until_matching_pong_and_new_meter(self):
         r = self.rx
         now = time.monotonic()

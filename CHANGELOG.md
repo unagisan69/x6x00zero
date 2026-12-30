@@ -1,3 +1,10 @@
+# x6x00zero 0.4.17
+
+- Remote now probes silent connections and waits for a timely response and fresh meter data before accepting commands. The two-second armed safety cutoff remains in place. Auto CQ stays stopped after a safety stop.
+- On macOS and Linux, edit callsign and grid under Settings → Station. Callsign edits apply to the app. Clear a field to follow the radio again.
+- On a paired X6100 with OpenX6X00 0.3.14 and the English 800×480 layout, save the grid to the radio from the desktop app. Exit FT8/FT4, disconnect the client and leave the radio on its home screen. Confirm the radio preview to save. The app then verifies the stored grid and callsign.
+- The Cardputer keeps its compact interface and receives the Remote recovery improvements.
+
 # x6x00zero 0.4.14
 
 - On macOS and Linux, FT8 and FT4 now have a shorter waterfall, separate RX and TX markers, searchable band activity and hover tips. New decodes scroll into view without changing your manual selection.
